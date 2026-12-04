@@ -117,9 +117,9 @@ class OvermindPages
             'serverSettings', 'eventBlockRule'
         ),
         'feeds' => array(
-            'index', 'add', 'edit', 'view', 'importFeeds',
+            'index', 'add', 'edit', 'view', 'importFeeds', 'searchCaches',
             'deleteSelection', 'previewIndex', 'previewEvent',
-            'getSelectedEvents', 'fetchSelectedFeeds'
+            'getSelectedEvents', 'fetchSelectedFeeds', 'compareFeeds'
         ),
         'taxiiServers' => array(
             'index', 'add', 'edit', 'delete', 'view', 'collectionsIndex',
@@ -151,6 +151,7 @@ class OvermindPages
             'index', 'add', 'edit', 'view', 'delete', 'deleteSelection'
         ),
         'api' => array('openapi', 'rest'),
+        'mispql' => array('index'),
         // One entry covers every documentation page, including the
         // administration ones — they all route through Pages::display().
         'pages' => array('display'),

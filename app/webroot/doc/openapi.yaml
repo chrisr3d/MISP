@@ -2,7 +2,7 @@ openapi: 3.0.0
 
 info:
   title: MISP Automation API
-  version: "2.5"
+  version: "3.0"
   description: |
 
     ### Getting Started
@@ -5254,18 +5254,15 @@ components:
         Note:
           type: object
           additionalProperties:
-            type: string
-            format: date-time
+            $ref: "#/components/schemas/SqlDateTime"
         Opinion:
           type: object
           additionalProperties:
-            type: string
-            format: date-time
+            $ref: "#/components/schemas/SqlDateTime"
         Relationship:
           type: object
           additionalProperties:
-            type: string
-            format: date-time
+            $ref: "#/components/schemas/SqlDateTime"
 
     MinimalAnalystDataEmpty:
       description: "Minimal Analyst Data"
@@ -5554,12 +5551,12 @@ components:
         disable_correlation:
           $ref: "#/components/schemas/DisableCorrelationFlag"
         first_seen:
-          oneOf:
+          anyOf:
             - $ref: "#/components/schemas/NullableMicroTimestamp"
             - type: string
               format: date-time
         last_seen:
-          oneOf:
+          anyOf:
             - $ref: "#/components/schemas/NullableMicroTimestamp"
             - type: string
               format: date-time
@@ -5664,6 +5661,8 @@ components:
           $ref: "#/components/schemas/PageSearchFilter"
         limit:
           $ref: "#/components/schemas/LimitSearchFilter"
+        offset:
+          $ref: "#/components/schemas/OffsetSearchFilter"
         value:
           $ref: "#/components/schemas/AttributeValue"
         value_cidr:
@@ -5679,7 +5678,7 @@ components:
         category:
           $ref: "#/components/schemas/AttributeCategory"
         org:
-          oneOf:
+          anyOf:
             - $ref: "#/components/schemas/OrganisationId"
             - $ref: "#/components/schemas/OrganisationName"
         tags:
@@ -5872,7 +5871,7 @@ components:
         decayed:
           type: boolean
         DecayingModel:
-          oneOf:
+          anyOf:
             - $ref: "#/components/schemas/DecayingModel"
             - $ref: "#/components/schemas/FullDecayingModel"
 
@@ -6207,12 +6206,12 @@ components:
         deleted:
           type: boolean
         first_seen:
-          oneOf:
+          anyOf:
             - $ref: "#/components/schemas/NullableMicroTimestamp"
             - type: string
               format: date-time
         last_seen:
-          oneOf:
+          anyOf:
             - $ref: "#/components/schemas/NullableMicroTimestamp"
             - type: string
               format: date-time
@@ -6257,6 +6256,8 @@ components:
           $ref: "#/components/schemas/PageSearchFilter"
         limit:
           $ref: "#/components/schemas/LimitSearchFilter"
+        offset:
+          $ref: "#/components/schemas/OffsetSearchFilter"
         timestamp:
           $ref: "#/components/schemas/Timestamp"
         object_name:
@@ -6280,7 +6281,7 @@ components:
         publish_timestamp:
           $ref: "#/components/schemas/Timestamp"
         org:
-          oneOf:
+          anyOf:
             - $ref: "#/components/schemas/OrganisationId"
             - $ref: "#/components/schemas/OrganisationName"
         uuid:
@@ -6864,7 +6865,16 @@ components:
         exclusive_predicate:
           type: boolean
         existing_tag:
-          type: boolean
+          description: >-
+            The tag already created on this instance for the entry, or false
+            if it has not been created yet.
+          oneOf:
+            - type: boolean
+              enum: [false]
+            - type: object
+              properties:
+                Tag:
+                  $ref: "#/components/schemas/Tag"
 
     ExtendedTaxonomyEntry:
       allOf:
@@ -6971,6 +6981,27 @@ components:
         - "default_restsearch_parameters"
         - "tag_numerical_value_override"
         - "event_index_hide_columns"
+        - "module_api_keys"
+        - "periodic_notification_filters"
+        - "ui_theme"
+        - "ui_bootstrap_theme"
+        - "event_template_user_form_mode"
+        - "dashboard_theme"
+        - "analyst_profile"
+
+    InternalUserSettingName:
+      description: >-
+        Settings MISP maintains itself. setSetting and getSetting refuse them,
+        and only site admins see them in the settings list.
+      type: string
+      enum:
+        - "oidc"
+        - "analyst_profile_comparison_set"
+        - "onboarding_pending"
+        - "value_intelligence_recent"
+        - "active_workspace"
+        - "recent_workspaces"
+        - "mispql_history"
 
     UserSetting:
       type: object
@@ -6978,15 +7009,24 @@ components:
         id:
           $ref: "#/components/schemas/UserSettingId"
         setting:
-          $ref: "#/components/schemas/UserSettingName"
-        value:
           anyOf:
-            - $ref: "#/components/schemas/DashboardUserSetting"
+            - $ref: "#/components/schemas/UserSettingName"
+            - $ref: "#/components/schemas/InternalUserSettingName"
+        value:
+          description: >-
+            Its shape depends on the setting; only some settings have a
+            dedicated schema below.
+          anyOf:
+            - type: array
+              items:
+                $ref: "#/components/schemas/DashboardUserSetting"
             - $ref: "#/components/schemas/PublishAlertFilterUserSetting"
             - $ref: "#/components/schemas/HomepageUserSetting"
             - $ref: "#/components/schemas/DefaultRestSearchParametersUserSetting"
             - $ref: "#/components/schemas/TagNumericalValueOverrideUserSetting"
             - $ref: "#/components/schemas/EventIndexHideColumnsUserSetting"
+            - type: string
+            - type: boolean
         user_id:
           $ref: "#/components/schemas/UserId"
         timestamp:
@@ -7050,18 +7090,17 @@ components:
           $ref: "#/components/schemas/RoleId"
         change_pw:
           description: "Password change required."
-          type: string
-          enum:
-            - "0"
-            - "1"
+          type: boolean
         contactalert:
           type: boolean
         disabled:
           type: boolean
         expiration:
+          description: "Date and time the account expires, in the server's time zone."
           type: string
-          format: date-time
+          pattern: '^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$'
           nullable: true
+          example: "2030-01-01 00:00:00"
         current_login:
           $ref: "#/components/schemas/Timestamp"
         last_login:
@@ -7069,9 +7108,9 @@ components:
         force_logout:
           type: boolean
         date_created:
-          $ref: "#/components/schemas/Timestamp"
+          $ref: "#/components/schemas/NullableTimestamp"
         date_modified:
-          $ref: "#/components/schemas/Timestamp"
+          $ref: "#/components/schemas/NullableTimestamp"
 
     User:
       allOf:
@@ -7161,6 +7200,7 @@ components:
           type: boolean
         restricted_to_domain:
           type: array
+          nullable: true
           items:
             type: string
             format: hostname
@@ -7886,7 +7926,7 @@ components:
       nullable: true
 
     SharingGroupId:
-      oneOf:
+      anyOf:
         - $ref: "#/components/schemas/SharingGroupIntId"
         - $ref: "#/components/schemas/SharingGroupUuidId"
 
@@ -7965,11 +8005,9 @@ components:
             sync_user_id:
               $ref: "#/components/schemas/UserId"
             created:
-              type: string
-              format: date-time
+              $ref: "#/components/schemas/SqlDateTime"
             modified:
-              type: string
-              format: date-time
+              $ref: "#/components/schemas/SqlDateTime"
             roaming:
               type: boolean
 
@@ -8173,8 +8211,7 @@ components:
         title:
           $ref: "#/components/schemas/LogTitle"
         created:
-          type: string
-          format: date-time
+          $ref: "#/components/schemas/SqlDateTime"
         model:
           $ref: "#/components/schemas/ModelName"
         model_id:
@@ -8186,8 +8223,9 @@ components:
         change:
           $ref: "#/components/schemas/LogChange"
         email:
+          description: "Email of the user who acted, or SYSTEM for actions MISP took itself."
           type: string
-          format: email
+          example: "SYSTEM"
         org:
           $ref: "#/components/schemas/OrganisationName"
         description:
@@ -8476,6 +8514,12 @@ components:
       default: "0"
       example: "1617875568"
 
+    SqlDateTime:
+      description: "Date and time as the database stores it, in the server's time zone."
+      type: string
+      pattern: '^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$'
+      example: "2024-01-31 13:45:00"
+
     NullableTimestamp:
       nullable: true
       type: string
@@ -8572,6 +8616,13 @@ components:
 
     LimitSearchFilter:
       description: "Maximum number of results to be returned. Can't be greater than the one set for your role. 0 means maximum."
+      type: integer
+      format: int32
+      nullable: true
+      minimum: 0
+
+    OffsetSearchFilter:
+      description: "Number of results to skip before the page starts, as in SQL: `limit` 3 with `offset` 4 returns the 5th to the 7th result. Needs a `limit` above 0, or the role's page size in its place; ignored next to `page`, whatever its value, and for `returnFormat` count. A non-negative integer or a string of digits: anything else, or an offset without a limit, is answered with HTTP 400. Results MISP leaves out after reading them make the page shorter and never move it. When applied, the response carries `X-Result-Offset`."
       type: integer
       format: int32
       nullable: true
@@ -8993,7 +9044,6 @@ components:
         - rpz
         - snort
         - suricata
-        - text
         - yara
         - yara-json
 
@@ -9032,10 +9082,12 @@ components:
         created:
           $ref: "#/components/schemas/Timestamp"
         expiration:
+          description: >-
+            Unix timestamp after which the key stops working, "0" for a key
+            that never expires.
           type: string
-          format: date-time
-          example: "1970-01-01 00:00:00"
-          nullable: true
+          pattern: '^\d+$'
+          example: "0"
         read_only:
           $ref: "#/components/schemas/IsReadOnly"
         user_id:
@@ -9050,7 +9102,13 @@ components:
             example: "127.0.0.1"
           nullable: true
         last_used:
-          $ref: "#/components/schemas/NullableTimestamp"
+          type: integer
+          nullable: true
+          description: >-
+            Unix timestamp of the key's last use, null if never used. Only
+            present when MISP.log_user_ips and MISP.log_user_ips_authkeys
+            are enabled.
+          example: 1617875568
 
     ApiError:
       type: object
@@ -10338,6 +10396,8 @@ components:
                 $ref: "#/components/schemas/PageSearchFilter"
               limit:
                 $ref: "#/components/schemas/LimitSearchFilter"
+              offset:
+                $ref: "#/components/schemas/OffsetSearchFilter"
               value:
                 $ref: "#/components/schemas/AttributeValue"
               value_cidr:
@@ -10349,7 +10409,7 @@ components:
               category:
                 $ref: "#/components/schemas/AttributeCategory"
               org:
-                oneOf:
+                anyOf:
                   - $ref: "#/components/schemas/OrganisationId"
                   - $ref: "#/components/schemas/OrganisationName"
               tags:
@@ -11211,6 +11271,12 @@ components:
       headers:
         X-Result-Count:
           $ref: "#/components/headers/X-Result-Count"
+        X-Result-Offset:
+          $ref: "#/components/headers/X-Result-Offset"
+        X-Result-Page-Limit:
+          $ref: "#/components/headers/X-Result-Page-Limit"
+        X-Skipped-Elements-Count:
+          $ref: "#/components/headers/X-Skipped-Elements-Count"
         X-Export-Module-Used:
           $ref: "#/components/headers/X-Export-Module-Used"
         X-Response-Format:
@@ -11466,6 +11532,12 @@ components:
       headers:
         X-Result-Count:
           $ref: "#/components/headers/X-Result-Count"
+        X-Result-Offset:
+          $ref: "#/components/headers/X-Result-Offset"
+        X-Result-Page-Limit:
+          $ref: "#/components/headers/X-Result-Page-Limit"
+        X-Skipped-Elements-Count:
+          $ref: "#/components/headers/X-Skipped-Elements-Count"
         X-Export-Module-Used:
           $ref: "#/components/headers/X-Export-Module-Used"
         X-Response-Format:
@@ -12018,6 +12090,7 @@ components:
                   enum:
                     - "gzip"
                     - "br"
+                    - "zstd"
 
     ServerPyMISPVersionResponse:
       description: "Server PyMISP version"
@@ -13152,6 +13225,12 @@ components:
       headers:
         X-Result-Count:
           $ref: "#/components/headers/X-Result-Count"
+        X-Result-Offset:
+          $ref: "#/components/headers/X-Result-Offset"
+        X-Result-Page-Limit:
+          $ref: "#/components/headers/X-Result-Page-Limit"
+        X-Skipped-Elements-Count:
+          $ref: "#/components/headers/X-Skipped-Elements-Count"
         X-Export-Module-Used:
           $ref: "#/components/headers/X-Export-Module-Used"
         X-Response-Format:
@@ -13742,6 +13821,21 @@ components:
   headers:
     X-Result-Count:
       description: Result set count
+      schema:
+        type: integer
+
+    X-Result-Offset:
+      description: "The offset this page started at: sent only when MISP applied the `offset` filter"
+      schema:
+        type: integer
+
+    X-Result-Page-Limit:
+      description: "The page size the role imposed: sent when it replaced a larger `limit`, or a missing one; never for `returnFormat` count. It is the role's `restsearch_limit_result`, else `MISP.default_restsearch_limit` (not for site admins), divided by 3 for objects and 10 for events, rounded up. `page` counts in this size; a page asked for by `offset` keeps its start."
+      schema:
+        type: integer
+
+    X-Skipped-Elements-Count:
+      description: "Rows MISP read and then left out of the result: attributes dropped by warninglists, decaying models or proposal blocking. They count towards `limit` and `offset`, so such a page is shorter. Always 0 for the other scopes."
       schema:
         type: integer
 
