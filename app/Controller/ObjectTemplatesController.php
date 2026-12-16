@@ -1,5 +1,6 @@
 <?php
 App::uses('AppController', 'Controller');
+App::uses('ObjectTemplateRailCards', 'Tools/RailCards');
 
 /**
  * @property ObjectTemplate  $ObjectTemplate
@@ -23,80 +24,10 @@ class ObjectTemplatesController extends AppController
     public function beforeFilter()
     {
         parent::beforeFilter();
-        if (in_array($this->request->action, ['objectMetaChoice', 'objectChoice', 'possibleObjectTemplates'], true)) {
+        if ($this->request->action === 'possibleObjectTemplates') {
             $this->Security->doNotGenerateToken = true;
         }
         $this->Security->unlockedActions[] = 'possibleObjectTemplates';
-    }
-
-    public function objectMetaChoice($eventId)
-    {
-        session_abort();
-
-        $metas = $this->ObjectTemplate->find('column', array(
-            'conditions' => array('ObjectTemplate.active' => 1),
-            'fields' => array('ObjectTemplate.meta-category'),
-            'order' => array('ObjectTemplate.meta-category asc'),
-            'unique' => true,
-        ));
-
-        $items = [[
-            'name' => __('All Objects'),
-            'value' => $this->baseurl . "/ObjectTemplates/objectChoice/$eventId/0"
-        ]];
-        foreach ($metas as $meta) {
-            $items[] = array(
-                'name' => $meta,
-                'value' => $this->baseurl . "/ObjectTemplates/objectChoice/$eventId/$meta",
-            );
-        }
-
-        $this->set('items', $items);
-        $this->set('options', array(
-            'multiple' => 0,
-        ));
-        $this->render('/Elements/generic_picker');
-    }
-
-    public function objectChoice($event_id, $category=false)
-    {
-        $user = $this->_closeSession();
-        $this->ObjectTemplate->populateIfEmpty($user);
-        $conditions = array('ObjectTemplate.active' => 1);
-        if ($category !== false && $category !== "0") {
-            $conditions['meta-category'] = $category;
-        }
-        $templates_raw = $this->ObjectTemplate->find('all', array(
-            'recursive' => -1,
-            'conditions' => $conditions,
-            'fields' => array('id', 'meta-category', 'name', 'description'),
-            'order' => array('ObjectTemplate.name asc')
-        ));
-
-        $items = array();
-        foreach($templates_raw as $template) {
-            $template = $template['ObjectTemplate'];
-            $items[] = array(
-                'name' => $template['name'],
-                'value' => $template['id'],
-                'template' => array(
-                    'name' => $template['name'],
-                    'infoExtra' => $template['description'],
-                    'infoContextual' => $template['meta-category']
-                )
-            );
-        }
-
-        $this->set('items', $items);
-        $this->set('options', array(
-            'functionName' => 'redirectAddObject',
-            'multiple' => 0,
-            'auto_open' => true,
-            'select_options' => array(
-                'additionalData' => array('event_id' => $event_id),
-            ),
-        ));
-        $this->render('/Elements/generic_picker');
     }
 
     public function view($id)
@@ -134,6 +65,36 @@ class ObjectTemplatesController extends AppController
         }
         $this->set('id', $id);
         $this->set('template', $this->viewVars['data']);
+        $railCards = new ObjectTemplateRailCards();
+        $template = $this->viewVars['data'];
+        $composition = $railCards->composition($template);
+        $this->set('railCards', RailCard::byId([
+            $railCards->slot('template-usage', $id),
+            $composition,
+        ]));
+        $this->set('elementCount', $composition['data']['total']);
+        $this->set('requiredBy', ClassRegistry::init('EventTemplateObjectDependency')->dependents(
+            $this->Auth->user(),
+            $template['ObjectTemplate']['uuid']
+        ));
+    }
+
+    /**
+     * One of the template page's lazy rail cards.
+     *
+     * @param int $id
+     * @param string $cardId
+     */
+    public function railCard($id, $cardId)
+    {
+        $template = $this->ObjectTemplate->find('first', [
+            'recursive' => -1,
+            'conditions' => ['ObjectTemplate.id' => (int)$id],
+        ]);
+        if (empty($template)) {
+            throw new NotFoundException(__('Invalid object template'));
+        }
+        $this->_renderRailCard((new ObjectTemplateRailCards())->lazy($cardId, $this->Auth->user(), $template));
     }
 
     public function delete($id)
@@ -144,10 +105,26 @@ class ObjectTemplatesController extends AppController
         }
     }
 
+    public function deleteSelection($id = null)
+    {
+        return $this->CRUD->deleteSelection($id, [
+            'modelName' => 'ObjectTemplate',
+            'restName' => 'ObjectTemplates',
+            'itemName' => 'ObjectTemplate',
+            'view' => 'ajax/objectTemplateDeleteConfirmationForm',
+            'checkModifyCallback' => function() {
+                return $this->userRole['perm_site_admin'];
+            },
+            'multiSuccessMessageCallback' => function($count) {
+                return __n('%s object template deleted.', '%s object templates deleted.', $count, $count);
+            }
+        ]);
+    }
+
     public function index($all = false)
     {
         $conditions = [];
-        if (!$all || !$this->_isSiteAdmin()) {
+        if ((!$all || !$this->_isSiteAdmin()) && $this->_isRest()) {
             $conditions['ObjectTemplate.active'] = 1;
             $this->set('all', false);
         } else {
@@ -168,7 +145,8 @@ class ObjectTemplatesController extends AppController
             return $this->restResponsePayload;
         }
         $this->set('list', $this->viewVars['data']);
-        $this->set('passedArgs', json_encode($this->passedArgs));
+        $this->set('templateFacts', $this->ObjectTemplate->indexFacts($this->viewVars['data']));
+        $this->set('passedArgs', JsonTool::encodeForScript($this->passedArgs));
         $this->set('passedArgsArray', []);
     }
 
@@ -179,6 +157,15 @@ class ObjectTemplatesController extends AppController
         }
         if (!empty($this->params['named']['force'])) {
             $force = $this->params['named']['force'];
+        }
+        if (!$this->_isRest() && $this->request->is('ajax') && $this->request->is('get')) {
+            $this->set('templateName', $type);
+            $this->set('force', !empty($force));
+            $this->layout = false;
+            return $this->render('ajax/update_confirmation');
+        }
+        if (!$this->request->is('post')) {
+            throw new MethodNotAllowedException('This action is only accessible via POST requests.');
         }
         $result = $this->ObjectTemplate->update($this->Auth->user(), $type, $force);
         $this->loadModel('ObjectRelationship');
@@ -248,7 +235,18 @@ class ObjectTemplatesController extends AppController
             }
             $this->Flash->success($message);
         }
-        $this->redirect(array('controller' => 'ObjectTemplates', 'action' => 'index'));
+        if (!$this->_isRest() && $type) {
+            $latest = $this->ObjectTemplate->find('first', [
+                'recursive' => -1,
+                'conditions' => ['ObjectTemplate.name' => $type],
+                'fields' => ['ObjectTemplate.id'],
+                'order' => ['ObjectTemplate.version DESC', 'ObjectTemplate.id DESC'],
+            ]);
+            if (!empty($latest)) {
+                return $this->redirect(['controller' => 'objectTemplates', 'action' => 'view', $latest['ObjectTemplate']['id']]);
+            }
+        }
+        $this->redirect(array('controller' => 'objectTemplates', 'action' => 'index'));
     }
 
     public function activate()
@@ -263,6 +261,71 @@ class ObjectTemplatesController extends AppController
         }
         $message = (($result == 1) ? 'activated' : 'disabled');
         return new CakeResponse(array('body'=> json_encode(array('saved' => true, 'success' => 'Template ' . $message . '.')), 'status' => 200, 'type' => 'json'));
+    }
+
+    public function toggleActive($id)
+    {
+        $this->request->allowMethod(['post']);
+
+        if (!is_numeric($id)) {
+            $message = __('Invalid object template.');
+            if ($this->_isRest()) {
+                return $this->RestResponse->saveFailResponse('ObjectTemplate', 'toggleActive', $id, $message);
+            } else {
+                $this->Flash->error($message);
+                return $this->redirect($this->referer());
+            }
+        }
+
+        $template = $this->ObjectTemplate->find('first', [
+            'recursive' => -1,
+            'conditions' => ['ObjectTemplate.id' => $id]
+        ]);
+
+        if (empty($template)) {
+            $message = __('Object template not found.');
+            if ($this->_isRest()) {
+                return $this->RestResponse->saveFailResponse('ObjectTemplate', 'toggleActive', $id, $message);
+            } else {
+                $this->Flash->error($message);
+                return $this->redirect($this->referer());
+            }
+        }
+
+        $result = $this->ObjectTemplate->setActive($id);
+
+        if ($result === false) {
+            $message = __('Could not toggle template state.');
+            if ($this->_isRest()) {
+                return $this->RestResponse->saveFailResponse('ObjectTemplate', 'toggleActive', $id, $message);
+            } else {
+                $this->Flash->error($message);
+                return $this->redirect($this->referer());
+            }
+        }
+        $newState = $result ? 1 : 0;
+        $text = $newState ? 'activated' : 'disabled';
+        $action = $newState ? 'activate' : 'deactivate';
+
+        $this->Log = ClassRegistry::init('Log');
+        $this->Log->create();
+        $this->Log->saveOrFailSilently([
+            'org' => $this->Auth->user('Organisation')['name'],
+            'model' => 'ObjectTemplate',
+            'model_id' => $id,
+            'email' => $this->Auth->user('email'),
+            'action' => $action,
+            'user_id' => $this->Auth->user('id'),
+            'title' => 'Object template ' . $text,
+            'change' => $template['ObjectTemplate']['name'] . ' - ' . $text,
+        ]);
+
+        if ($this->_isRest()) {
+            return $this->RestResponse->saveSuccessResponse('ObjectTemplate', 'toggleActive', $id, $this->response->type());
+        } else {
+            $this->Flash->success(__('Template %s.', $text));
+            return $this->redirect($this->referer());
+        }
     }
 
     public function getToggleField()
@@ -287,6 +350,18 @@ class ObjectTemplatesController extends AppController
     {
         session_abort();
         $this->request->allowMethod(['post']);
+
+        if (isset($this->request->data['typesByRow'])) {
+            $typesByRow = $this->_jsonDecode($this->request->data['typesByRow']);
+            if (!is_array($typesByRow)) {
+                throw new BadRequestException(__('Expected attribute types by row.'));
+            }
+            $attribute = ClassRegistry::init('MispAttribute');
+            $typesByRow = array_filter($typesByRow, static function ($type) use ($attribute) {
+                return is_string($type) && isset($attribute->typeDefinitions[$type]);
+            });
+            return $this->RestResponse->viewData($this->ObjectTemplate->suggestFreetextObjects($typesByRow), 'json');
+        }
 
         $attributeTypes = $this->request->data['attributeTypes'];
         $templates = $this->ObjectTemplate->fetchPossibleTemplatesBasedOnTypes($attributeTypes)['templates'];

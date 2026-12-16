@@ -20,6 +20,8 @@ App::uses('BlowfishConstantPasswordHasher', 'Controller/Component/Auth');
 class User extends AppModel
 {
     private const PERIODIC_USER_SETTING_KEY = 'periodic_notification_filters';
+    private const GPG_PUBLIC_KEY_CACHE_KEY = 'misp:instance_gpg_public_key';
+    private const GPG_PUBLIC_KEY_CACHE_TTL = 180;
     public const PERIODIC_NOTIFICATIONS = ['notification_daily', 'notification_weekly', 'notification_monthly'];
 
     public $displayField = 'email';
@@ -104,16 +106,6 @@ class User extends AppModel
                         //'last' => false, // Stop validation after this rule
                         //'on' => 'create', // Limit validation to 'create' or 'update' operations
                 ),
-        ),
-        'authkey' => array(
-            'minlength' => array(
-                'rule' => array('minlength', 40),
-                'message' => 'A authkey of a minimum length of 40 is required.',
-                'required' => true,
-            ),
-            'valueNotEmpty' => array(
-                'rule' => array('valueNotEmpty'),
-            ),
         ),
         'invited_by' => array(
             'numeric' => array(
@@ -217,8 +209,9 @@ class User extends AppModel
             'finderQuery' => '',
             'counterQuery' => ''
         ),
-        'Post',
-        'UserSetting',
+        'UserSetting' => array(
+            'dependent' => true
+        ),
         'UserLoginProfile'
         // 'AuthKey' - readd once the initial update storm is over
     );
@@ -250,14 +243,51 @@ class User extends AppModel
     /** @var CryptGpgExtended|null|false */
     private $gpg;
 
+    /**
+     * Whether $user may be shown other users' e-mail addresses.
+     *
+     * Site admins always may; everyone else only on an instance that has
+     * opted in with `Security.disclose_user_emails` (default off, and
+     * described as "allow for the user e-mail addresses to be shown to
+     * non site-admin users"). Static so the dashboard widgets, which hold
+     * an auth-user array rather than a model instance, can share it -
+     * NewUsersWidget and UserContributionToplistWidget each carried their
+     * own copy of this expression, and DashboardsController::listTemplates
+     * carried a fourth, different rule that was gated on the render mode.
+     *
+     * @param array $user An auth user array.
+     * @return bool
+     */
+    public static function canSeeEmails(array $user)
+    {
+        if (!empty($user['Role']['perm_site_admin'])) {
+            return true;
+        }
+        return !empty(Configure::read('Security.disclose_user_emails'));
+    }
+
+    /**
+     * External backends find an account by its e-mail (or `sub`) on login and
+     * may rewrite its org and role, so only site admins may pre-bind one.
+     *
+     * @return bool
+     */
+    public static function externalAuthEnabled()
+    {
+        return !empty(Configure::read('Security.auth')) ||
+            Configure::read('ApacheSecureAuth.apacheEnv') ||
+            Configure::read('Plugin.CustomAuth_enable');
+    }
+
     public function __construct($id = false, $table = null, $ds = null)
     {
         parent::__construct($id, $table, $ds);
 
         // bind AuthKey just when authkey table already exists. This is important for updating from old versions
         if (in_array('auth_keys', $this->getDataSource()->listSources(), true)) {
+            // dependent: a deleted user's keys would otherwise pass to a user given its id again
             $this->bindModel([
-                'hasMany' => ['AuthKey']
+                'hasMany' => ['AuthKey' => ['dependent' => true]]
             ], false);
         }
     }
@@ -273,9 +303,6 @@ class User extends AppModel
         }
         if (empty($user['certif_public'])) {
             $user['certif_public'] = '';
-        }
-        if (empty($user['authkey'])) {
-            $user['authkey'] = $this->generateAuthKey();
         }
         if (empty($user['nids_sid'])) {
             $user['nids_sid'] = mt_rand(1000000, 9999999);
@@ -519,19 +546,6 @@ class User extends AppModel
         return RandomTool::random_str(true, $passwordLength, $characters);
     }
 
-    public function checkAndCorrectPgps()
-    {
-        $fails = array();
-        $users = $this->find('all', array('recursive' => 0));
-
-        foreach ($users as $user) {
-            if (strlen($user['User']['gpgkey']) && strpos($user['User']['gpgkey'], "\n")) {
-                $fails[] = $user['User']['id'] . ':' . $user['User']['id'];
-            }
-        }
-        return $fails;
-    }
-
     /**
      * 0 - true if key is valid
      * 1 - User e-mail
@@ -628,7 +642,7 @@ class User extends AppModel
             return true;
         } catch (Exception $e) {
             if ($e->getPrevious()) {
-                return $e->getMessage() . ": " . $e->getPrevious()->getMessage();
+                return $e->getMessage() . " " . $e->getPrevious()->getMessage();
             }
 
             return $e->getMessage();
@@ -646,7 +660,7 @@ class User extends AppModel
         foreach ($users as $k => $user) {
             $result = $this->testSmimeCertificate($user['User']['certif_public']);
             if ($result !== true) {
-                $results[$user['User']['id']] = array(0 => true, 1 => $user['User']['email']);
+                $results[$user['User']['id']] = array(0 => true, 1 => $user['User']['email'], 2 => $result);
             }
         }
         return $results;
@@ -715,20 +729,6 @@ class User extends AppModel
     }
 
     /**
-     * Get the current user and rearrange it to be in the same format as in the auth component.
-     * @param string $authkey
-     * @return array|null
-     */
-    public function getAuthUserByAuthkey($authkey)
-    {
-        if (empty($authkey)) {
-            throw new InvalidArgumentException('Invalid user auth key.');
-        }
-        $conditions = array('User.authkey' => $authkey);
-        return $this->getAuthUserByConditions($conditions);
-    }
-
-    /**
      * @param string $auth_key
      * @return array|null
      */
@@ -793,7 +793,7 @@ class User extends AppModel
     }
 
     /**
-     * Fetch all users that have access to an event / discussion for e-mailing (or maybe something else in the future.
+     * Fetch all users that have access to an event for e-mailing (or maybe something else in the future.
      * parameters are an array of org IDs that are owners (for an event this would be orgc and org)
      * @param array $owners Event owners
      * @param int $distribution
@@ -975,8 +975,6 @@ class User extends AppModel
         unset($fields['certif_public']);
         // Do not fetch password from db, it is automatically fetched by BaseAuthenticate::_findUser
         unset($fields['password']);
-        // Do not fetch authkey from db, it is sensitive and not need
-        unset($fields['authkey']);
         $fields = array_keys($fields);
 
         foreach ($this->belongsTo as $relatedModel => $foo) {
@@ -1011,6 +1009,13 @@ class User extends AppModel
                 ),
                 'fields' => array('User.id', 'User.email', 'User.org_id')
             ));
+        }
+        // With neither an org admin nor a site admin on the instance both finds
+        // come back empty, and the caller tests isset($admin['email']) - so
+        // return the shape it expects rather than reading a key off an empty
+        // array.
+        if (empty($admin['User'])) {
+            return array();
         }
 
         return $admin['User'];
@@ -1117,6 +1122,38 @@ class User extends AppModel
         ));
     }
 
+    /**
+     * Role IDs that grant site admin privileges.
+     * @return array
+     */
+    public function getSiteAdminRoleIds()
+    {
+        return $this->Role->find('column', array(
+            'conditions' => array('Role.perm_site_admin' => 1),
+            'fields' => array('Role.id')
+        ));
+    }
+
+    /**
+     * Whether the given user ID belongs to a site admin. Unlike getSiteAdmins(),
+     * this deliberately ignores the disabled flag: a disabled site admin must
+     * still be protected from lower-privileged (org) admins.
+     * @param int $userId
+     * @return bool
+     */
+    public function isUserSiteAdmin($userId)
+    {
+        if (empty($userId)) {
+            return false;
+        }
+        $target = $this->find('first', array(
+            'recursive' => -1,
+            'conditions' => array('User.id' => $userId),
+            'contain' => array('Role' => array('fields' => array('perm_site_admin')))
+        ));
+        return !empty($target['Role']['perm_site_admin']);
+    }
+
     public function verifyPassword($user_id, $password)
     {
         $currentUser = $this->find('first', array(
@@ -1144,15 +1181,13 @@ class User extends AppModel
      */
     public function createInitialUser($orgId)
     {
-        $authKeyOld = $this->generateAuthKey();
-        $authKeyNew = $this->generateAuthKey();
+        $authKey = $this->generateAuthKey();
         $admin = array('User' => array(
             'id' => 1,
             'email' => 'admin@admin.test',
             'org_id' => $orgId,
             'password' => 'admin',
             'confirm_password' => 'admin',
-            'authkey' => $authKeyOld,
             'nids_sid' => 4000000,
             'newsread' => 0,
             'role_id' => 1,
@@ -1160,17 +1195,14 @@ class User extends AppModel
         ));
         $this->validator()->remove('password'); // password is too simple, remove validation
         $this->save($admin);
-        if (!empty(Configure::read("Security.advanced_authkeys"))) {
-            $newKey = [
-                'authkey' => $authKeyNew,
-                'user_id' => 1,
-                'comment' => 'Initial auto-generated key',
-                'allowed_ips' => null,
-            ];
-            $this->AuthKey->create();
-            $this->AuthKey->save($newKey);
-        }
-        return empty(Configure::read("Security.advanced_authkeys")) ? $authKeyOld : $authKeyNew;
+        $this->AuthKey->create();
+        $this->AuthKey->save([
+            'authkey' => $authKey,
+            'user_id' => 1,
+            'comment' => 'Initial auto-generated key',
+            'allowed_ips' => null,
+        ]);
+        return $authKey;
     }
 
     public function resetAllSyncAuthKeysRouter($user, $jobId = false)
@@ -1260,32 +1292,22 @@ class User extends AppModel
 
     public function resetauthkey($user, $id, $alert = false, $keyId = null)
     {
-        $this->id = $id;
-        if (!$id || !$this->exists($id)) {
+        $updatedUser = $this->find('first', array(
+            'conditions' => ['User.id' => $id],
+            'recursive' => -1,
+            'contain' => ['Role']
+        ));
+        if (empty($updatedUser)) {
             return false;
         }
-        $updatedUser = $this->read();
+        if (empty($user['Role']['perm_site_admin']) && !empty($updatedUser['Role']['perm_site_admin'])) {                                                                                              
+            return false;                                           
+        }        
         if (empty($user['Role']['perm_site_admin']) && !($user['Role']['perm_admin'] && $user['org_id'] == $updatedUser['User']['org_id']) && ($user['id'] != $id)) {
             return false;
         }
-        if (empty(Configure::read('Security.advanced_authkeys'))) {
-            $oldKey = $this->data['User']['authkey'];
-            $newkey = $this->generateAuthKey();
-            $this->updateField($updatedUser['User'], 'authkey', $newkey);
-            $this->extralog(
-                    $user,
-                    'reset_auth_key',
-                    __('Authentication key for user %s (%s) updated.',
-                        $updatedUser['User']['id'],
-                        $updatedUser['User']['email']
-                    ),
-                    $fieldsResult = ['authkey' =>  [$oldKey, $newkey]],
-                    $updatedUser
-            );
-        } else {
-            $this->AuthKey = ClassRegistry::init('AuthKey');
-            $newkey = $this->AuthKey->resetAuthKey($id, $keyId);
-        }
+        $this->AuthKey = ClassRegistry::init('AuthKey');
+        $newkey = $this->AuthKey->resetAuthKey($id, $keyId);
         if ($alert) {
             $baseurl = Configure::read('MISP.external_baseurl');
             if (empty($baseurl)) {
@@ -1358,20 +1380,54 @@ class User extends AppModel
     }
 
     /**
+     * Instance public key, cached in redis to avoid a gnupg export on every
+     * request - the endpoint serving it is reachable unauthenticated.
+     *
      * @return array|null
      * @throws Exception
      */
     public function getGpgPublicKey()
     {
+        try {
+            $redis = RedisTool::init();
+        } catch (Exception $e) {
+            $redis = false;
+        }
+        if ($redis) {
+            try {
+                $cached = $redis->get(self::GPG_PUBLIC_KEY_CACHE_KEY);
+                if (!empty($cached)) {
+                    $cached = RedisTool::deserialize($cached);
+                    if (is_array($cached) && count($cached) === 2) {
+                        return $cached;
+                    }
+                }
+            } catch (Exception $e) {
+                // Cached value could not be fetched or read, generate it again
+            }
+        }
+
         $cryptGpg = $this->initializeGpg();
-        $this->CryptoGraphicKey = ClassRegistry::init('CrytpographicKey');
+        $this->CryptoGraphicKey = ClassRegistry::init('CryptographicKey');
         $fingerprint = $this->CryptoGraphicKey->ingestInstanceKey();
         if (!$fingerprint) {
             return null;
         }
 
         $publicKey = $cryptGpg->exportPublicKey($fingerprint);
-        return array($fingerprint, $publicKey);
+        $key = array($fingerprint, $publicKey);
+        if ($redis) {
+            try {
+                $redis->setex(
+                    self::GPG_PUBLIC_KEY_CACHE_KEY,
+                    self::GPG_PUBLIC_KEY_CACHE_TTL,
+                    RedisTool::serialize($key)
+                );
+            } catch (Exception $e) {
+                // Caching the key is best effort only
+            }
+        }
+        return $key;
     }
 
     public function getOrgActivity($orgId, $params=array())
@@ -1393,11 +1449,7 @@ class User extends AppModel
         $sparklineData = array();
         foreach ($events as $event) {
             $date = date("Y-m-d", $event['Event']['timestamp']);
-            if (!isset($sparklineData[$event['Event']['attribute_count']][$date])) {
-                $sparklineData[$date] = $event['Event']['attribute_count'];
-            } else {
-                $sparklineData[$date] += $event['Event']['attribute_count'];
-            }
+            $sparklineData[$date] = ($sparklineData[$date] ?? 0) + (int)$event['Event']['attribute_count'];
         }
 
         // get first and last timestamp
@@ -1435,7 +1487,6 @@ class User extends AppModel
             'disabled' => 0,
             'newsread' => 0,
             'change_pw' => 1,
-            'authkey' => $this->generateAuthKey(),
             'termsaccepted' => 0,
             'org_id' => $org_id,
             'role_id' => $role_id,
@@ -1603,35 +1654,6 @@ class User extends AppModel
             $this->gpg = false;
             return null;
         }
-    }
-
-    public function updateToAdvancedAuthKeys()
-    {
-        $users = $this->find('all', [
-            'recursive' => -1,
-            'contain' => ['AuthKey'],
-            'fields' => ['id', 'authkey']
-        ]);
-        $updated = 0;
-        foreach ($users as $user) {
-            if (!empty($user['AuthKey'])) {
-                $currentKeyStart = substr($user['User']['authkey'], 0, 4);
-                $currentKeyEnd = substr($user['User']['authkey'], -4);
-                foreach ($user['AuthKey'] as $authkey) {
-                    if ($authkey['authkey_start'] === $currentKeyStart && $authkey['authkey_end'] === $currentKeyEnd) {
-                        continue 2;
-                    }
-                }
-            }
-            $this->AuthKey->create();
-            $this->AuthKey->save([
-                'authkey' => $user['User']['authkey'],
-                'expiration' => 0,
-                'user_id' => $user['User']['id']
-            ]);
-            $updated += 1;
-        }
-        return $updated;
     }
 
     public function checkNotificationBanStatus(array $user)
@@ -1902,21 +1924,54 @@ class User extends AppModel
      */
     public function generatePeriodicSummary(int $userId, string $period, $rendered = true, $lastdays=7)
     {
-        $allowedPeriods = array_map(function($period) {
-            return substr($period, strlen('notification_'));
-        }, self::PERIODIC_NOTIFICATIONS);
-        $allowedPeriods[] = 'custom';
-        if (!in_array($period, $allowedPeriods, true)) {
-            throw new InvalidArgumentException(__('Invalid period. Must be one of %s', JsonTool::encode(self::PERIODIC_NOTIFICATIONS)));
+        App::import('Tools', 'SendEmail');
+        $summary = $this->collectPeriodicSummary($userId, $period, $lastdays);
+        if ($summary === null) {
+            return null;
         }
 
-        $user = $this->getAuthUser($userId);
-        App::import('Tools', 'SendEmail');
-        $periodicSettings = $this->fetchPeriodicSettingForUser($userId, true);
-        $filters = $this->getUsablePeriodicSettingForUser($periodicSettings, $period, $lastdays);
+        $templateName = $period == 'custom' ? 'daily' : $period;
+        $emailTemplate = $this->prepareEmailTemplate($templateName);
+        $emailTemplate->set('baseurl', $this->Event->__getAnnounceBaseurl());
+        $emailTemplate->set('events', $summary['events']);
+        $emailTemplate->set('filters', $summary['filters']);
+        $emailTemplate->set('periodicSettings', $summary['periodicSettings']);
+        $emailTemplate->set('period_days', $summary['periodDays']);
+        $emailTemplate->set('period', $period);
+        $emailTemplate->set('aggregated_context', $this->__renderAggregatedContext($summary['context']));
+        $emailTemplate->set('trending_summary', $this->__renderTrendingSummary($summary['trendData']));
+        $emailTemplate->set('security_recommendations', $this->__renderSecurityRecommendations([
+            'course_of_action' => $summary['courseOfAction'],
+        ]));
+        $emailTemplate->set('analysisLevels', $this->Event->analysisLevels);
+        $emailTemplate->set('distributionLevels', $this->Event->distributionLevels);
+        if ($rendered) {
+            $summary = $emailTemplate->render();
+            return $summary->format() === 'text' ? $summary->text : $summary->html;
+        }
+        return $emailTemplate;
+    }
+
+    /**
+     * What a periodic summary is drawn from, for the email and the summary
+     * page alike.
+     *
+     * @param int $userId
+     * @param string $period 'daily', 'weekly', 'monthly' or 'custom'
+     * @param int|false $lastdays the length of a custom period
+     * @return array|null null when no event matches
+     * @throws InvalidArgumentException
+     * @throws JsonException
+     */
+    public function collectPeriodicSummary(int $userId, string $period, $lastdays = 7)
+    {
+        $scope = $this->periodicSummaryScope($userId, $period, $lastdays);
+        $user = $scope['user'];
+        $periodicSettings = $scope['periodicSettings'];
+        $filters = $scope['filters'];
+        $lastdays = $scope['lastdays'];
+        $eventid = $scope['eventIds'];
         $filtersForRestSearch = $filters; // filters for restSearch are slightly different than fetchEvent
-        $filtersForfilterEventIds = $filters; // filters for restSearch are slightly different than fetchEvent
-        $eventid = $this->Event->filterEventIds($user, $filtersForfilterEventIds);
         unset($filters['tags']);
         $filters['last'] = $this->resolveTimeDelta($filters['last']);
         $filters['sgReferenceOnly'] = true;
@@ -1945,38 +2000,61 @@ class User extends AppModel
         }
         $finalContext = $this->Event->restSearch($user, 'context', $filtersForRestSearch, false, false, $elementCounter, $renderView);
         $finalContext = JsonTool::decode($finalContext->intoString());
-        $aggregated_context = $this->__renderAggregatedContext($finalContext);
         $rollingWindows = $periodicSettings['trending_period_amount'] ?: 2;
         $trendAnalysis = $this->Event->getTrendsForTagsFromEvents($events, $this->periodToDays($period, $lastdays), $rollingWindows, $periodicSettings['trending_for_tags']);
         $tagFilterPrefixes = $periodicSettings['trending_for_tags'] ?: array_keys($trendAnalysis['all_tags']);
-        $trendData = [
-            'trendAnalysis' => $trendAnalysis,
-            'tagFilterPrefixes' => $tagFilterPrefixes,
-        ];
-        $trending_summary = $this->__renderTrendingSummary($trendData);
-        $securityRecommendationsData = [
-            'course_of_action' => $this->Event->extractRelatedCourseOfActions($events),
-        ];
-        $security_recommendations = $this->__renderSecurityRecommendations($securityRecommendationsData);
 
-        $templateName = $period == 'custom' ? 'daily' : $period;
-        $emailTemplate = $this->prepareEmailTemplate($templateName);
-        $emailTemplate->set('baseurl', $this->Event->__getAnnounceBaseurl());
-        $emailTemplate->set('events', $events);
-        $emailTemplate->set('filters', $filters);
-        $emailTemplate->set('periodicSettings', $periodicSettings);
-        $emailTemplate->set('period_days', $this->periodToDays($period, $lastdays));
-        $emailTemplate->set('period', $period);
-        $emailTemplate->set('aggregated_context', $aggregated_context);
-        $emailTemplate->set('trending_summary', $trending_summary);
-        $emailTemplate->set('security_recommendations', $security_recommendations);
-        $emailTemplate->set('analysisLevels', $this->Event->analysisLevels);
-        $emailTemplate->set('distributionLevels', $this->Event->distributionLevels);
-        if ($rendered) {
-            $summary = $emailTemplate->render();
-            return $summary->format() === 'text' ? $summary->text : $summary->html;
+        return [
+            'user' => $user,
+            'periodicSettings' => $periodicSettings,
+            'filters' => $filters,
+            'eventIds' => $eventid,
+            'events' => $events,
+            'period' => $period,
+            'periodDays' => $this->periodToDays($period, $lastdays),
+            'context' => $finalContext,
+            'trendData' => [
+                'trendAnalysis' => $trendAnalysis,
+                'tagFilterPrefixes' => $tagFilterPrefixes,
+            ],
+            'courseOfAction' => $this->Event->extractRelatedCourseOfActions($events),
+        ];
+    }
+
+    /**
+     * Which events a periodic summary covers, without fetching them: the
+     * user's settings turned into filters, and the ids they match.
+     *
+     * @param int $userId
+     * @param string $period 'daily', 'weekly', 'monthly' or 'custom'
+     * @param int|false $lastdays the length of a custom period
+     * @return array user, periodicSettings, filters, lastdays, eventIds
+     * @throws InvalidArgumentException
+     * @throws JsonException
+     */
+    public function periodicSummaryScope(int $userId, string $period, $lastdays = 7)
+    {
+        $allowedPeriods = array_map(function($period) {
+            return substr($period, strlen('notification_'));
+        }, self::PERIODIC_NOTIFICATIONS);
+        $allowedPeriods[] = 'custom';
+        if (!in_array($period, $allowedPeriods, true)) {
+            throw new InvalidArgumentException(__('Invalid period. Must be one of %s', JsonTool::encode(self::PERIODIC_NOTIFICATIONS)));
         }
-        return $emailTemplate;
+        // Only a custom period has a length of its own
+        $lastdays = $period === 'custom' ? max(1, (int)$lastdays) : false;
+
+        $user = $this->getAuthUser($userId);
+        $periodicSettings = $this->fetchPeriodicSettingForUser($userId, true);
+        $filters = $this->getUsablePeriodicSettingForUser($periodicSettings, $period, $lastdays);
+        $filtersForfilterEventIds = $filters;
+        return [
+            'user' => $user,
+            'periodicSettings' => $periodicSettings,
+            'filters' => $filters,
+            'lastdays' => $lastdays,
+            'eventIds' => $this->Event->filterEventIds($user, $filtersForfilterEventIds),
+        ];
     }
 
     private function __renderAggregatedContext(array $restSearchOutput): string
@@ -2039,7 +2117,7 @@ class User extends AppModel
         return $this->periodToDays($period) . 'd';
     }
 
-    private function periodToDays(string $period='daily', $lastdays = false): int
+    public function periodToDays(string $period='daily', $lastdays = false): int
     {
         if ($lastdays !== false) {
             return $lastdays;
@@ -2059,14 +2137,6 @@ class User extends AppModel
         $template = new SendEmailTemplate("notification_$period");
         $template->subject($subject);
         return $template;
-    }
-
-    /**
-     * @return bool
-     */
-    public function advancedAuthkeysEnabled()
-    {
-        return !empty(Configure::read("Security.advanced_authkeys"));
     }
 
     /**
@@ -2097,7 +2167,7 @@ class User extends AppModel
      * @return bool
      * @throws RedisException
      */
-    public function checkForSessionDestruction($id, $sessionCreationTimestamp)
+    public function checkForSessionDestruction($id, $sessionCreationTimestamp, $sessionId = null)
     {
         try {
             $redis = RedisTool::init();
@@ -2105,14 +2175,15 @@ class User extends AppModel
             return false;
         }
 
-        list($cutoff, $allcutoff) = $redis->mGet(['misp:session_destroy:' . $id, 'misp:session_destroy:all']);
-        if (
-            empty($cutoff) ||
-            (
-                !empty($allcutoff) &&
-                $allcutoff < $cutoff
-            )
-        ) {
+        list($cutoff, $allcutoff, $revoked) = $redis->mGet([
+            'misp:session_destroy:' . $id,
+            'misp:session_destroy:all',
+            'misp:session_revoked:' . $sessionId,
+        ]);
+        if (!empty($sessionId) && !empty($revoked)) {
+            return true;
+        }
+        if (empty($cutoff) || (!empty($allcutoff) && $allcutoff > $cutoff)) {
             $cutoff = $allcutoff;
         }
         if ($cutoff && $sessionCreationTimestamp < $cutoff) {
@@ -2120,6 +2191,37 @@ class User extends AppModel
         }
 
         return false;
+    }
+
+    /**
+     * Web sessions of $userId ('all': every user) created before $timestamp
+     * end at their next request.
+     *
+     * @param int|string $userId
+     * @param int $timestamp
+     * @throws Exception when Redis is unavailable
+     */
+    public function setSessionDestroyCutoff($userId, $timestamp)
+    {
+        RedisTool::init()->set('misp:session_destroy:' . $userId, $timestamp);
+    }
+
+    /**
+     * Without session locking, a request still running at logout writes the
+     * old session back; the marker ends it at its next request.
+     */
+    public function revokeSession($sessionId)
+    {
+        if (empty($sessionId)) {
+            return;
+        }
+        try {
+            $redis = RedisTool::init();
+        } catch (Exception $e) {
+            return;
+        }
+        $ttl = (int)ini_get('session.gc_maxlifetime') + 3600;
+        $redis->set('misp:session_revoked:' . $sessionId, 1, ['ex' => $ttl]);
     }
 
     public function forgotRouter($email, $ip)
@@ -2155,6 +2257,31 @@ class User extends AppModel
         }
     }
 
+    /**
+     * MISP.baseurl as saved in the environment, the database or config.php. Not
+     * the runtime value: bootstrap.php fills that from the request's Host header.
+     *
+     * @return string|null
+     */
+    protected function savedBaseurl()
+    {
+        App::uses('EnvSetting', 'Tools');
+        $env = EnvSetting::readSettings();
+        if (!empty($env['MISP.baseurl'])) {
+            return $env['MISP.baseurl'];
+        }
+        if (Configure::read('MISP.system_setting_db')) {
+            $saved = ClassRegistry::init('SystemSetting')->getSettings();
+            if (!empty($saved['MISP.baseurl'])) {
+                return $saved['MISP.baseurl'];
+            }
+        }
+        App::uses('PhpReader', 'Configure');
+        $reader = new PhpReader();
+        $config = $reader->read('config');
+        return isset($config['MISP']['baseurl']) ? $config['MISP']['baseurl'] : null;
+    }
+
     public function forgot($email, $ip)
     {
         $user = $this->find('first', [
@@ -2167,14 +2294,21 @@ class User extends AppModel
         if (empty($user)) {
             return false;
         }
+        $baseurl = Configure::read('MISP.external_baseurl');
+        if (empty($baseurl)) {
+            $baseurl = $this->savedBaseurl();
+        }
+        if (empty($baseurl)) {
+            $this->log('Password reset needs MISP.baseurl or MISP.external_baseurl to be set, no reset mail was sent.', LOG_ERR);
+            return false;
+        }
         $token = RandomTool::random_str(true, 40);
         RedisTool::init()->set('misp:forgot:' . $token, $user['User']['id'], ['nx', 'ex' => 600]);
-        $baseurl = Configure::check('MISP.external_baseurl') ? Configure::read('MISP.external_baseurl') : Configure::read('MISP.baseurl');
         $default_forgot_email = [];
         $default_forgot_email['enc'] = Configure::read('MISP.forgotPasswordText') ? 
-            Configure::read('MISP.default_forgot_email') :
+            Configure::read('MISP.forgotPasswordText') :
                 'Dear MISP user,\n\nyou have requested a password reset on the MISP instance at $misp. Click the link below to change your password.\n\n\$reset_link\n\nThe link above is only valid for 10 minutes, feel free to request a new one if it has expired.\n\nIf you haven\'t requested a password reset, reach out to your admin team and let them know that someone has attempted it in your stead.\n\nMake sure you keep the contents of this e-mail confidential, do NOT ever forward it as it contains a reset token that is equivalent of a password if acted upon. The IP used to trigger the request was: $ip\n\nBest regards,\nYour MISP admin team';
-        $default_forgot_email['no_enc'] = Configure::read('MISP.default_forgot_email_no_enc') ? 
+        $default_forgot_email['no_enc'] = Configure::read('MISP.forgotPasswordTextNoEnc') ? 
             Configure::read('MISP.forgotPasswordTextNoEnc') :
                 'Dear MISP user,\n\nyou have requested a password reset on the MISP instance at $misp, however, no valid encryption key was found for your user and thus we cannot deliver your reset token. Please get in touch with your org admin / with an instance site admin to ask for a reset.\n\nThe IP used to trigger the request was: $ip\n\nBest regards,\nYour MISP admin team';
         $body = [];
@@ -2237,11 +2371,8 @@ class User extends AppModel
                 'perm_tagger' => 1,
             ]];
             $this->Role->save($siteAdmin);
-            // PostgreSQL: update value of auto incremented serial primary key after setting the column by force
-            if (!$this->isMysql()) {
-                $sql = "SELECT setval('roles_id_seq', (SELECT MAX(id) FROM roles));";
-                $this->Role->query($sql);
-            }
+            // The id was set by force above, so the sequence has to catch up.
+            $this->Role->resetAutoIncrement();
         }
 
         if (!$this->Organisation->hasAny(['Organisation.local' => true])) {
@@ -2255,11 +2386,8 @@ class User extends AppModel
                 'local' => 1,
             ]];
             $this->Organisation->save($org);
-            // PostgreSQL: update value of auto incremented serial primary key after setting the column by force
-            if (!$this->isMysql()) {
-                $sql = "SELECT setval('organisations_id_seq', (SELECT MAX(id) FROM organisations));";
-                $this->Organisation->query($sql);
-            }
+            // The id was set by force above, so the sequence has to catch up.
+            $this->Organisation->resetAutoIncrement();
             $orgId = $this->Organisation->id;
         }
 
@@ -2374,7 +2502,12 @@ class User extends AppModel
         return ['ip' => $ip, 'User' => $user];
     }
 
-    public function getUserRestLimit($user, $Controller)
+    /**
+     * @param array $user
+     * @param string $controllerName the limit is divided for Objects and Events
+     * @return int
+     */
+    public function getUserRestLimit($user, $controllerName)
     {
         $divisors = [
             'Attributes' => 1,
@@ -2384,7 +2517,6 @@ class User extends AppModel
         if (!empty($user['Role'])){
             $role = $user['Role'];
         } else {
-            $Controller->loadModel('Role');
             $role = $this->Role->find('first', [
                 'conditions' => ['Role.id' => $user['role_id']],
                 'recursive' => -1,
@@ -2396,8 +2528,8 @@ class User extends AppModel
         } else {
             $roleLimit = $role['perm_site_admin'] ? 0 : (int) Configure::read('MISP.default_restsearch_limit');
         }
-        if ($roleLimit > 0 && isset($divisors[$Controller->name])) {
-            $roleLimit = (int)ceil($roleLimit / $divisors[$Controller->name]);
+        if ($roleLimit > 0 && isset($divisors[$controllerName])) {
+            $roleLimit = (int)ceil($roleLimit / $divisors[$controllerName]);
         }
         return $roleLimit;
     }

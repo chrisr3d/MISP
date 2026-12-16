@@ -28,7 +28,7 @@ class UserShell extends AppShell
             'parser' => [
                 'arguments' => [
                     'email' => ['help' => __('E-mail address (also used as the username.'), 'required' => true],
-                    'role_id' => ['help' => __('Role ID of the user. For a list of available roles, use `cake Roles list`.'), 'required' => true],
+                    'role_id' => ['help' => __('Role ID of the user. For a list of available roles, use `cake Role list`.'), 'required' => true],
                     'org_id' => ['help' => __('Organisation under which the user should be created'), 'required' => true],
                     'password' => ['help' => __('Enter a password to assign to the user (optional) - if none is set, the user will receive a temporary password.')]
                 ],
@@ -175,7 +175,6 @@ class UserShell extends AppShell
         if ($this->params['json']) {
             // do not fetch sensitive or big values
             $schema = $this->User->schema();
-            unset($schema['authkey']);
             unset($schema['password']);
             unset($schema['gpgkey']);
             unset($schema['certif_public']);
@@ -223,7 +222,6 @@ class UserShell extends AppShell
         $result = $this->User->save($user);
         // do not fetch sensitive or big values
         $schema = $this->User->schema();
-        unset($schema['authkey']);
         unset($schema['password']);
         unset($schema['gpgkey']);
         unset($schema['certif_public']);
@@ -267,37 +265,25 @@ class UserShell extends AppShell
         if (strlen($authkey) !== 40) {
             $this->error('Authkey has not valid format.');
         }
-        if (Configure::read('Security.advanced_authkeys')) {
-            $user = $this->User->AuthKey->getAuthUserByAuthKey($authkey, true);
-            if (empty($user)) {
-                $this->error("Given authkey doesn't belong to any user.");
-            }
-
-            $isExpired = $user['authkey_expiration'] && $user['authkey_expiration'] < time();
-
-            $this->out($this->json([
-                'user_id' => $user['id'],
-                'email' => $user['email'],
-                'org_id' => $user['org_id'],
-                'authkey_id' => $user['authkey_id'],
-                'authkey_expiration' => $user['authkey_expiration'],
-                'authkey_expired' => $isExpired,
-                'allowed_ips' => $user['allowed_ips'],
-                'authkey_read_only' => $user['authkey_read_only'],
-            ]));
-
-            $this->_stop($isExpired ? 2 : 0);
-        } else {
-            $user = $this->User->getAuthUserByAuthkey($authkey);
-            if (empty($user)) {
-                $this->error("Given authkey doesn't belong to any user.");
-            }
-            $this->out($this->json([
-                'user_id' => $user['id'],
-                'email' => $user['email'],
-                'org_id' => $user['org_id'],
-            ]));
+        $user = $this->User->AuthKey->getAuthUserByAuthKey($authkey, true);
+        if (empty($user)) {
+            $this->error("Given authkey doesn't belong to any user.");
         }
+
+        $isExpired = $user['authkey_expiration'] && $user['authkey_expiration'] < time();
+
+        $this->out($this->json([
+            'user_id' => $user['id'],
+            'email' => $user['email'],
+            'org_id' => $user['org_id'],
+            'authkey_id' => $user['authkey_id'],
+            'authkey_expiration' => $user['authkey_expiration'],
+            'authkey_expired' => $isExpired,
+            'allowed_ips' => $user['allowed_ips'],
+            'authkey_read_only' => $user['authkey_read_only'],
+        ]));
+
+        $this->_stop($isExpired ? 2 : 0);
     }
 
     /**
@@ -311,7 +297,6 @@ class UserShell extends AppShell
 
         $cache = [];
         $randomKey = random_bytes(16);
-        $advancedAuthKeysEnabled = (bool)Configure::read('Security.advanced_authkeys');
 
         while (true) {
             $authkey = fgets(STDIN); // read line from STDIN
@@ -335,11 +320,7 @@ class UserShell extends AppShell
             $user = false;
             for ($i = 0; $i < 5; $i++) {
                 try {
-                    if ($advancedAuthKeysEnabled) {
-                        $user = $this->User->AuthKey->getAuthUserByAuthKey($authkey);
-                    } else {
-                        $user = $this->User->getAuthUserByAuthkey($authkey);
-                    }
+                    $user = $this->User->AuthKey->getAuthUserByAuthKey($authkey);
                     break;
                 } catch (PDOException $e) {
                     $this->log($e->getMessage());
@@ -414,12 +395,22 @@ class UserShell extends AppShell
         if (!is_array($auth)) {
             throw new Exception("`Security.auth` config value must be array.");
         }
-        if (!in_array('OidcAuth.Oidc', $auth, true)) {
-            $this->error('This method is currently supported just by OIDC auth provider');
+        $hasOidc = in_array('OidcAuth.Oidc', $auth, true);
+        $hasLdap = in_array('LdapAuth.Ldap', $auth, true);
+        if (!$hasOidc && !$hasLdap) {
+            $this->error('This method is currently supported just by the OIDC and LDAP auth providers');
         }
 
-        App::uses('Oidc', 'OidcAuth.Lib');
-        $oidc = new Oidc($this->User);
+        // Both providers expose isUserValid()/blockInvalidUser(), so the loop
+        // below does not care which one it is talking to. OIDC wins when both
+        // are enabled, which is what this command did before LDAP was added.
+        if ($hasOidc) {
+            App::uses('Oidc', 'OidcAuth.Lib');
+            $provider = new Oidc($this->User);
+        } else {
+            App::uses('LdapSync', 'LdapAuth.Lib');
+            $provider = new LdapSync($this->User);
+        }
 
         $conditions = ['User.disabled' => false]; // fetch just not disabled users
 
@@ -445,9 +436,9 @@ class UserShell extends AppShell
             $user = $user['User'];
 
             if ($blockInvalid) {
-                $result = $oidc->blockInvalidUser($user, true, $update);
+                $result = $provider->blockInvalidUser($user, true, $update);
             } else {
-                $result = $oidc->isUserValid($user, true, $update);
+                $result = $provider->isUserValid($user, true, $update);
             }
 
             $this->out("{$user['email']}: " . ($result ? '<success>valid</success>' : '<error>invalid</error>'));
@@ -487,24 +478,11 @@ class UserShell extends AppShell
             $this->error('The new auth key needs to be 40 characters long and only alphanumeric.');
         }
 
-        if (empty(Configure::read('Security.advanced_authkeys'))) {
-            $oldKey = $user['authkey'];
-            if (empty($newkey)) {
-                $newkey = $this->User->generateAuthKey();
-            }
-            $this->User->updateField($user, 'authkey', $newkey);
-            $this->Log->createLogEntry('SYSTEM', 'reset_auth_key', 'User', $user['id'],
-                __('Authentication key for user %s (%s) updated.', $user['id'], $user['email']),
-                ['authkey' =>  [$oldKey, $newkey]]
-            );
-            $this->out("Authentication key changed to: $newkey");
+        $newkey = $this->User->AuthKey->resetAuthKey($user['id'], null, $newkey);
+        if ($newkey) {
+            $this->out("Old authentication keys disabled and new key created: $newkey");
         } else {
-            $newkey = $this->User->AuthKey->resetAuthKey($user['id'], null, $newkey);
-            if ($newkey) {
-                $this->out("Old authentication keys disabled and new key created: $newkey");
-            } else {
-                $this->error('There is problem with changing auth key.');
-            }
+            $this->error('There is problem with changing auth key.');
         }
     }
 

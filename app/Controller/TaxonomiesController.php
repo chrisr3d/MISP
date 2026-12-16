@@ -1,5 +1,6 @@
 <?php
 App::uses('AppController', 'Controller');
+App::uses('TaxonomyRailCards', 'Tools/RailCards');
 
 /**
  * @property Taxonomy $Taxonomy
@@ -29,6 +30,18 @@ class TaxonomiesController extends AppController
             $conditions['Taxonomy.id'] = $this->__search($this->passedArgs['value']);
         }
 
+        // The Filters panel: each facet's values counted beside the other filters
+        App::uses('TaxonomyIndexFilters', 'Tools');
+        $panelFilters = TaxonomyIndexFilters::fromParams($this->params['named']);
+        if (!empty($panelFilters) || !$this->IndexFilter->isRest()) {
+            $panel = TaxonomyIndexFilters::apply($this->Taxonomy->indexFilterRows($conditions), $panelFilters);
+            if ($panel['ids'] !== null) {
+                $conditions['AND'][] = ['Taxonomy.id' => $panel['ids'] ?: [-1]];
+            }
+            $this->set('panelCounts', $panel['counts']);
+        }
+        $this->set('panelFilters', $panelFilters);
+
         $params = [
             'filters' => ['enabled', 'namespace', 'description'],
             'quickFilters' => ['namespace', 'description'],
@@ -40,7 +53,7 @@ class TaxonomiesController extends AppController
                 ]
             ],
             'afterFind' => function ($taxonomies) {
-                return $this->__tagCount($taxonomies);
+                return $this->Taxonomy->attachTagCounts($taxonomies);
             }
         ];
         $this->CRUD->index($params);
@@ -48,12 +61,15 @@ class TaxonomiesController extends AppController
             return $this->restResponsePayload;
         }
         $this->set('taxonomies', $this->viewVars['data']);
+        $this->set('taxonomyFacts', $this->Taxonomy->indexCardFacts(
+            Hash::extract($this->viewVars['data'], '{n}.Taxonomy.id')
+        ));
         $this->set('passedArgsArray', $this->passedArgs);
     }
 
     public function view($id)
     {
-        $taxonomy = $this->Taxonomy->getTaxonomy($id, $this->_isRest());
+        $taxonomy = $this->Taxonomy->getTaxonomy($id, true);
         if (empty($taxonomy)) {
             throw new NotFoundException(__('Taxonomy not found.'));
         }
@@ -62,14 +78,39 @@ class TaxonomiesController extends AppController
             return $this->RestResponse->viewData($taxonomy, $this->response->type());
         }
 
+        $this->set('tag_count', count($taxonomy['entries']));
+        $this->set('entries', $taxonomy['entries']);
+
+        $railCards = new TaxonomyRailCards();
+        $this->set('railCards', RailCard::byId([
+            $railCards->vocabulary($taxonomy),
+            $railCards->slot('taxonomy-usage', $taxonomy['Taxonomy']['id']),
+            $railCards->freshness($taxonomy, $this->ACL->canUserAccess($this->Auth->user(), 'taxonomies', 'update')),
+        ]));
         $this->set('taxonomy', $taxonomy['Taxonomy']);
         $this->set('id', $taxonomy['Taxonomy']['id']);
+        $this->set('palette', $this->Taxonomy->declaredPalettes([$taxonomy['Taxonomy']['id']])[$taxonomy['Taxonomy']['id']] ?? []);
+    }
+
+    /**
+     * One of the taxonomy page's lazy rail cards.
+     *
+     * @param int $id
+     * @param string $cardId
+     */
+    public function railCard($id, $cardId)
+    {
+        $taxonomy = $this->Taxonomy->getTaxonomy($id);
+        if (empty($taxonomy)) {
+            throw new NotFoundException(__('Taxonomy not found.'));
+        }
+        $this->_renderRailCard((new TaxonomyRailCards())->lazy($cardId, $this->Auth->user(), $taxonomy));
     }
 
     public function taxonomy_tags($id)
     {
-        $urlparams = '';
         App::uses('CustomPaginationTool', 'Tools');
+        App::uses('TaxonomyTagFilters', 'Tools');
         $filter = isset($this->passedArgs['filter']) ? $this->passedArgs['filter'] : false;
         $taxonomy = $this->Taxonomy->getTaxonomy($id, true, $filter);
         if (empty($taxonomy)) {
@@ -77,10 +118,11 @@ class TaxonomiesController extends AppController
         }
         $this->loadModel('EventTag');
         $this->loadModel('AttributeTag');
+        $user = $this->Auth->user();
 
         $tagIds = array_column(array_column(array_column($taxonomy['entries'], 'existing_tag'), 'Tag'), 'id');
-        $eventCount = $this->EventTag->countForTags($tagIds, $this->Auth->user());
-        $attributeTags = $this->AttributeTag->countForTags($tagIds, $this->Auth->user());
+        $eventCount = $this->EventTag->countForTags($tagIds, $user);
+        $attributeTags = $this->AttributeTag->countForTags($tagIds, $user);
 
         foreach ($taxonomy['entries'] as $key => $value) {
             $count = 0;
@@ -93,32 +135,73 @@ class TaxonomiesController extends AppController
             $taxonomy['entries'][$key]['events'] = $count;
             $taxonomy['entries'][$key]['attributes'] = $count_a;
         }
+
+        $isRest = $this->_isRest();
+        $panelFilters = [];
+        $sort = 'tag';
+        if (!$isRest) {
+            // The page reads each entry's parts; it lists them in the
+            // taxonomy's own order unless asked otherwise
+            $predicates = $this->Taxonomy->predicateList($taxonomy['Taxonomy']['id']);
+            $taxonomy['entries'] = $this->Taxonomy->describeEntries($taxonomy, $predicates);
+            foreach ($taxonomy['entries'] as $key => $entry) {
+                $taxonomy['entries'][$key]['position'] = $key;
+            }
+            $sort = 'position';
+            $this->set('predicates', $predicates);
+            $scored = $twoLevel = false;
+            foreach ($taxonomy['entries'] as $entry) {
+                $scored = $scored || (isset($entry['numerical_value']) && is_numeric($entry['numerical_value']));
+                $twoLevel = $twoLevel || $entry['value'] !== null;
+            }
+            $this->set('scored', $scored);
+            $this->set('twoLevel', $twoLevel);
+
+            // The Filters panel: each facet's values counted beside the other filters
+            $panelFilters = TaxonomyTagFilters::fromParams($this->params['named']);
+            $panel = TaxonomyTagFilters::apply(
+                array_map([TaxonomyTagFilters::class, 'row'], $taxonomy['entries']),
+                $panelFilters
+            );
+            if ($panel['ids'] !== null) {
+                $taxonomy['entries'] = array_values(array_intersect_key($taxonomy['entries'], array_flip($panel['ids'])));
+            }
+            $this->set('panelCounts', $panel['counts']);
+        }
+        $this->set('panelFilters', $panelFilters);
+
         $customPagination = new CustomPaginationTool();
         $params = $customPagination->createPaginationRules($taxonomy['entries'], $this->passedArgs, 'TaxonomyEntry');
         if ($params['sort'] == 'id') {
-            $params['sort'] = 'tag';
+            $params['sort'] = $sort;
         }
-        $params['options'] = ['filter' => $filter];
+        $params['options'] = ['filter' => $filter] + $panelFilters;
         $this->params->params['paging'] = array($this->modelClass => $params);
         $params = $customPagination->applyRulesOnArray($taxonomy['entries'], $params, 'taxonomies');
-        if ($this->_isRest()) {
+        if ($isRest) {
             return $this->RestResponse->viewData($taxonomy, $this->response->type());
         }
 
-        if (isset($this->passedArgs['pages'])) {
-            $currentPage = $this->passedArgs['pages'];
-        } else {
-            $currentPage = 1;
+        // When an event the user can see last carried each tag of the page
+        $pageTagIds = [];
+        foreach ($taxonomy['entries'] as $entry) {
+            if (!empty($entry['events'])) {
+                $pageTagIds[] = (int)$entry['existing_tag']['Tag']['id'];
+            }
         }
-        $this->set('page', $currentPage);
+        $last = $this->EventTag->lastEventDateForTags($pageTagIds, $user);
+        foreach ($taxonomy['entries'] as $key => $entry) {
+            $tagId = (int)($entry['existing_tag']['Tag']['id'] ?? 0);
+            $taxonomy['entries'][$key]['last_event'] = isset($last[$tagId]) ? strtotime($last[$tagId]) : null;
+        }
 
         $this->set('entries', $taxonomy['entries']);
-        $this->set('urlparams', $urlparams);
-        $this->set('passedArgs', json_encode($this->passedArgs));
+        $this->set('passedArgs', JsonTool::encodeForScript($this->passedArgs));
         $this->set('passedArgsArray', $this->passedArgs);
         $this->set('taxonomy', $taxonomy['Taxonomy']);
         $this->set('id', $taxonomy['Taxonomy']['id']);
         $this->set('title_for_layout', __('%s Taxonomy Library', h(strtoupper($taxonomy['Taxonomy']['namespace']))));
+        $this->layout = false;
         $this->render('ajax/taxonomy_tags');
     }
 
@@ -234,6 +317,60 @@ class TaxonomiesController extends AppController
         }
     }
 
+    public function toggleEnable($id)
+    {
+        $this->request->allowMethod(['post']);
+
+        $taxonomy = $this->Taxonomy->find('first', array(
+            'recursive' => -1,
+            'conditions' => array('Taxonomy.id' => $id)
+        ));
+
+        if (empty($taxonomy)) {
+            $message = __('Invalid taxonomy.');
+            if ($this->_isRest()) {
+                return $this->RestResponse->saveFailResponse('Taxonomy', 'toggleEnable', $id, $message);
+            } else {
+                $this->Flash->error($message);
+                return $this->redirect($this->referer());
+            }
+        }
+
+        $newState = !$taxonomy['Taxonomy']['enabled'];
+        $taxonomy['Taxonomy']['enabled'] = $newState;
+
+        if (!$newState) {
+            $this->Taxonomy->disableTags($id);
+        }
+
+        $result = $this->Taxonomy->save($taxonomy);
+
+        $action = $newState ? 'enable' : 'disable';
+        $text = $newState ? 'enabled' : 'disabled';
+
+        $this->__log(
+            $action,
+            $id,
+            'Taxonomy ' . $text,
+            $taxonomy['Taxonomy']['namespace'] . ' - ' . $text
+        );
+
+        if ($this->_isRest()) {
+            if ($result) {
+                return $this->RestResponse->saveSuccessResponse('Taxonomy', 'toggleEnable', $id, $this->response->type());
+            } else {
+                return $this->RestResponse->saveFailResponse('Taxonomy', 'toggleEnable', $id, __('Could not toggle state.'), $this->response->type());
+            }
+        } else {
+            if ($result) {
+                $this->Flash->success(__('Taxonomy %s.', $text));
+            } else {
+                $this->Flash->error(__('Something went wrong.'));
+            }
+            return $this->redirect($this->referer());
+        }
+    }
+
     public function import()
     {
         $this->request->allowMethod(['post']);
@@ -248,6 +385,9 @@ class TaxonomiesController extends AppController
 
     public function update()
     {
+        if (!$this->request->is('post')) {
+            throw new MethodNotAllowedException('This action is only accessible via POST requests.');
+        }
         $result = $this->Taxonomy->update();
         $fails = 0;
         $successes = 0;
@@ -295,19 +435,42 @@ class TaxonomiesController extends AppController
 
     public function addTag($taxonomy_id = false)
     {
+        if (!$this->_isRest()) {
+            $this->layout=false;
+        }
         if ($this->request->is('get')) {
             if (empty($taxonomy_id) && !empty($this->request->params['named']['taxonomy_id'])) {
                 $taxonomy_id = $this->request->params['named']['taxonomy_id'];
             }
-            if (
-                empty($taxonomy_id) ||
-                empty($this->request->params['named']['name'])
-            ) {
+            if (empty($taxonomy_id)) {
                 throw new MethodNotAllowedException(__('Taxonomy ID or tag name must be provided.'));
-            } else {
-                $this->request->data['Taxonomy']['taxonomy_id'] = $taxonomy_id;
-                $this->request->data['Taxonomy']['name'] = $this->request->params['named']['name'];
             }
+            if (empty($this->request->params['named']['name'])) {
+                if ($this->_isRest()) {
+                    throw new MethodNotAllowedException(__('Taxonomy ID or tag name must be provided.'));
+                }
+                $taxonomy = $this->Taxonomy->find('first', [
+                    'conditions' => ['Taxonomy.id' => $taxonomy_id],
+                    'contain' => [
+                        'TaxonomyPredicate' => [
+                            'fields' => ['TaxonomyPredicate.id', 'TaxonomyPredicate.value'],
+                            'TaxonomyEntry' => ['fields' => ['TaxonomyEntry.id', 'TaxonomyEntry.value']]
+                        ]
+                    ]
+                ]);
+                if (empty($taxonomy)) {
+                    throw new NotFoundException(__('Taxonomy not found.'));
+                }
+                // Same counter as the index cell, so the two never disagree.
+                $counted = $this->Taxonomy->attachTagCounts([$taxonomy])[0];
+                $this->set('taxonomy', $counted['Taxonomy']);
+                $this->set('currentCount', $counted['current_count']);
+                $this->set('totalCount', $counted['total_count']);
+                $this->layout = false;
+                return $this->render('ajax/taxonomyEnableAllTagsConfirmationForm');
+            }
+            $this->request->data['Taxonomy']['taxonomy_id'] = $taxonomy_id;
+            $this->request->data['Taxonomy']['name'] = $this->request->params['named']['name'];
         } else {
             if ($taxonomy_id) {
                 $result = $this->Taxonomy->addTags($taxonomy_id);
@@ -403,19 +566,50 @@ class TaxonomiesController extends AppController
 
     public function disableTag($taxonomy_id = false)
     {
+        if (!$this->_isRest()) {
+            $this->layout=false;
+        }
         if ($this->request->is('get')) {
             if (empty($taxonomy_id) && !empty($this->request->params['named']['taxonomy_id'])) {
                 $taxonomy_id = $this->request->params['named']['taxonomy_id'];
             }
-            if (
-                empty($taxonomy_id) ||
-                empty($this->request->params['named']['name'])
-            ) {
+            if (empty($taxonomy_id)) {
                 throw new MethodNotAllowedException(__('Taxonomy ID or tag name must be provided.'));
-            } else {
-                $this->request->data['Taxonomy']['taxonomy_id'] = $taxonomy_id;
-                $this->request->data['Taxonomy']['name'] = $this->request->params['named']['name'];
             }
+            if (empty($this->request->params['named']['name'])) {
+                /*
+                 * No tag named: this is the index's "enable all" asking before
+                 * it creates every tag the taxonomy is still missing. The
+                 * question and the creation share this URL, so the confirmation
+                 * form carries a token the POST can spend.
+                 *
+                 * REST keeps the old complaint.
+                 */
+                if ($this->_isRest()) {
+                    throw new MethodNotAllowedException(__('Taxonomy ID or tag name must be provided.'));
+                }
+                $taxonomy = $this->Taxonomy->find('first', [
+                    'conditions' => ['Taxonomy.id' => $taxonomy_id],
+                    'contain' => [
+                        'TaxonomyPredicate' => [
+                            'fields' => ['TaxonomyPredicate.id', 'TaxonomyPredicate.value'],
+                            'TaxonomyEntry' => ['fields' => ['TaxonomyEntry.id', 'TaxonomyEntry.value']]
+                        ]
+                    ]
+                ]);
+                if (empty($taxonomy)) {
+                    throw new NotFoundException(__('Taxonomy not found.'));
+                }
+                // Same counter as the index cell, so the two never disagree.
+                $counted = $this->Taxonomy->attachTagCounts([$taxonomy])[0];
+                $this->set('taxonomy', $counted['Taxonomy']);
+                $this->set('currentCount', $counted['current_count']);
+                $this->set('totalCount', $counted['total_count']);
+                $this->layout = false;
+                return $this->render('ajax/taxonomyEnableAllTagsConfirmationForm');
+            }
+            $this->request->data['Taxonomy']['taxonomy_id'] = $taxonomy_id;
+            $this->request->data['Taxonomy']['name'] = $this->request->params['named']['name'];
         } else {
             if ($taxonomy_id) {
                 $result = $this->Taxonomy->disableTags($taxonomy_id);
@@ -469,6 +663,22 @@ class TaxonomiesController extends AppController
         }
     }
 
+    public function deleteSelection($id = null)
+    {
+        return $this->CRUD->deleteSelection($id, [
+            'modelName' => 'Taxonomy',
+            'restName' => 'Taxonomies',
+            'itemName' => 'Taxonomy',
+            'view' => 'ajax/taxonomyDeleteConfirmationForm',
+            'checkModifyCallback' => function() {
+                return $this->userRole['perm_site_admin'];
+            },
+            'multiSuccessMessageCallback' => function($count) {
+                return __n('%s taxonomy deleted.', '%s taxonomies deleted.', $count, $count);
+            }
+        ]);
+    }
+
     public function toggleRequired($id)
     {
         $taxonomy = $this->Taxonomy->find('first', array(
@@ -479,20 +689,36 @@ class TaxonomiesController extends AppController
             return $this->RestResponse->saveFailResponse('Taxonomy', 'toggleRequired', $id, 'Invalid Taxonomy', $this->response->type());
         }
         if ($this->request->is('post')) {
-            $taxonomy['Taxonomy']['required'] = $this->request->data['Taxonomy']['required'];
-            $result = $this->Taxonomy->save($taxonomy);
-            if ($result) {
-                return $this->RestResponse->saveSuccessResponse('Taxonomy', 'toggleRequired', $id, $this->response->type());
+            if ($this->_isRest()) {
+                $taxonomy['Taxonomy']['required'] = $this->request->data['Taxonomy']['required'];
             } else {
-                return $this->RestResponse->saveFailResponse('Taxonomy', 'toggleRequired', $id, $this->validationError, $this->response->type());
+                $taxonomy['Taxonomy']['required'] = !$taxonomy['Taxonomy']['required'];
+            }
+            $result = $this->Taxonomy->save($taxonomy);
+            if ($this->_isRest()) {
+                if ($result) {
+                    return $this->RestResponse->saveSuccessResponse('Taxonomy', 'toggleRequired', $id, $this->response->type());
+                } else {
+                    return $this->RestResponse->saveFailResponse('Taxonomy', 'toggleRequired', $id, $this->validationError, $this->response->type());
+                }
+            } else {
+                if ($result) {
+                    $this->Flash->success(__('Required field switched.'));
+                    $this->redirect($this->referer());
+                } else {
+                    $this->Flash->error(__('Something went wrong.'));
+                    $this->redirect($this->referer());
+                }
             }
         }
 
-        $this->set('required', !$taxonomy['Taxonomy']['required']);
-        $this->set('id', $id);
-        $this->autoRender = false;
-        $this->layout = false;
-        $this->render('ajax/toggle_required');
+        if ($this->_isRest()) {
+            $this->set('required', !$taxonomy['Taxonomy']['required']);
+            $this->set('id', $id);
+            $this->autoRender = false;
+            $this->layout = false;
+            $this->render('ajax/toggle_required');
+        }
     }
 
     public function toggleHighlighted($id)
@@ -505,20 +731,36 @@ class TaxonomiesController extends AppController
             return $this->RestResponse->saveFailResponse('Taxonomy', 'toggleHighlighted', $id, 'Invalid Taxonomy', $this->response->type());
         }
         if ($this->request->is('post')) {
-            $taxonomy['Taxonomy']['highlighted'] = $this->request->data['Taxonomy']['highlighted'];
-            $result = $this->Taxonomy->save($taxonomy);
-            if ($result) {
-                return $this->RestResponse->saveSuccessResponse('Taxonomy', 'toggleHighlighted', $id, $this->response->type());
+            if ($this->_isRest()) {
+                $taxonomy['Taxonomy']['highlighted'] = $this->request->data['Taxonomy']['highlighted'];
             } else {
-                return $this->RestResponse->saveFailResponse('Taxonomy', 'toggleHighlighted', $id, $this->validationError, $this->response->type());
+                $taxonomy['Taxonomy']['highlighted'] = !$taxonomy['Taxonomy']['highlighted'];
+            }
+            $result = $this->Taxonomy->save($taxonomy);
+            if ($this->_isRest()) {
+                if ($result) {
+                    return $this->RestResponse->saveSuccessResponse('Taxonomy', 'toggleHighlighted', $id, $this->response->type());
+                } else {
+                    return $this->RestResponse->saveFailResponse('Taxonomy', 'toggleHighlighted', $id, $this->validationError, $this->response->type());
+                }
+            } else {
+                if ($result) {
+                    $this->Flash->success(__('Highlighted field switched.'));
+                    $this->redirect($this->referer());
+                } else {
+                    $this->Flash->error(__('Something went wrong.'));
+                    $this->redirect($this->referer());
+                }
             }
         }
 
-        $this->set('highlighted', !$taxonomy['Taxonomy']['highlighted']);
-        $this->set('id', $id);
-        $this->autoRender = false;
-        $this->layout = false;
-        $this->render('ajax/toggle_highlighted');
+        if ($this->_isRest()) {
+            $this->set('highlighted', !$taxonomy['Taxonomy']['highlighted']);
+            $this->set('id', $id);
+            $this->autoRender = false;
+            $this->layout = false;
+            $this->render('ajax/toggle_highlighted');
+        }
     }
 
     /**
@@ -534,53 +776,6 @@ class TaxonomiesController extends AppController
         /** @var Log $log */
         $log = ClassRegistry::init('Log');
         $log->createLogEntry($this->Auth->user(), $action, 'Taxonomy', $modelId, $title, $change);
-    }
-
-    /**
-     * Attach tag counts.
-     * @param array $taxonomies
-     * @return array
-     */
-    private function __tagCount(array $taxonomies)
-    {
-        $tags = [];
-        foreach ($taxonomies as $taxonomyPos => $taxonomy) {
-            $total = 0;
-            foreach ($taxonomy['TaxonomyPredicate'] as $predicate) {
-                if (isset($predicate['TaxonomyEntry']) && !empty($predicate['TaxonomyEntry'])) {
-                    foreach ($predicate['TaxonomyEntry'] as $entry) {
-                        $tag = mb_strtolower($taxonomy['Taxonomy']['namespace'] . ':' . $predicate['value'] . '="' . $entry['value'] . '"');
-                        $tags[$tag] = $taxonomyPos;
-                        $total++;
-                    }
-                } else {
-                    $tag = mb_strtolower($taxonomy['Taxonomy']['namespace'] . ':' . $predicate['value']);
-                    $tags[$tag] = $taxonomyPos;
-                    $total++;
-                }
-            }
-            $taxonomies[$taxonomyPos]['total_count'] = $total;
-            $taxonomies[$taxonomyPos]['current_count'] = 0;
-            unset($taxonomies[$taxonomyPos]['TaxonomyPredicate']);
-        }
-
-        $this->loadModel('Tag');
-        $existingTags = $this->Tag->find('column', [
-            'fields' => ['Tag.name'],
-            'conditions' => [
-                'lower(Tag.name)' => array_keys($tags),
-                'hide_tag' => 0
-            ],
-        ]);
-
-        foreach ($existingTags as $existingTag) {
-            $existingTag = mb_strtolower($existingTag);
-            if (isset($tags[$existingTag])) {
-                $taxonomies[$tags[$existingTag]]['current_count']++;
-            }
-        }
-
-        return $taxonomies;
     }
 
     private function __search($value)
@@ -625,6 +820,148 @@ class TaxonomiesController extends AppController
         $conversionResult = $this->Taxonomy->normalizeCustomTagsToTaxonomyFormat();
         $this->Flash->success(__('%s tags successfully converted. %s row updated.', $conversionResult['tag_converted'], $conversionResult['row_updated']));
         $this->redirect(array('controller' => 'taxonomies', 'action' => 'index'));
+    }
+
+
+    // --- ENABLED ---
+    public function massEnable($idList = null)
+    {
+        return $this->_massToggleState($idList, 1, 'enabled');
+    }
+
+    public function massDisable($idList = null)
+    {
+        return $this->_massToggleState($idList, 0, 'enabled');
+    }
+
+    // --- REQUIRED ---
+    public function massRequire($idList = null)
+    {
+        return $this->_massToggleState($idList, 1, 'required');
+    }
+
+    public function massOptional($idList = null)
+    {
+        return $this->_massToggleState($idList, 0, 'required');
+    }
+
+    // --- HIGHLIGHTED ---
+    public function massHighlight($idList = null)
+    {
+        return $this->_massToggleState($idList, 1, 'highlighted');
+    }
+
+    public function massRemoveHighlight($idList = null)
+    {
+        return $this->_massToggleState($idList, 0, 'highlighted');
+    }
+
+    private function _massToggleState($idList = null, $state = null, $field = '')
+    {
+        $ids = $this->_massActionIdList($idList, 'Taxonomy');
+
+        if (empty($ids)) {
+            $message = __('Invalid IDs provided.');
+            if ($this->_isRest()) {
+                return $this->RestResponse->saveFailResponse('Taxonomies', 'massToggle', false, $message, $this->response->type());
+            }
+            return new CakeResponse([
+                'body' => json_encode(['saved' => false, 'errors' => $message]),
+                'status' => 200,
+                'type' => 'json'
+            ]);
+        }
+
+        if (!in_array($field, ['enabled', 'required', 'highlighted'])) {
+            $message = __('Invalid field provided.');
+            if ($this->_isRest()) {
+                return $this->RestResponse->saveFailResponse('Taxonomies', 'massToggle', false, $message, $this->response->type());
+            }
+            return new CakeResponse([
+                'body' => json_encode(['saved' => false, 'errors' => $message]),
+                'status' => 200,
+                'type' => 'json'
+            ]);
+        }
+
+        if ($this->request->is('post') || $this->request->is('put')) {
+            $successCount = 0;
+
+            foreach ($ids as $id) {
+                $this->Taxonomy->id = $id;
+
+                if ($this->Taxonomy->exists()) {
+                    if ($this->Taxonomy->saveField($field, $state)) {
+
+                        if ($field === 'enabled' && !$state) {
+                            $this->Taxonomy->disableTags($id);
+                        }
+                        // Log
+                        // $action = $state ? 'enable' : 'disable';
+                        // if ($field === 'required') {
+                        //     $action = $state ? 'required' : 'required';
+                        // } elseif ($field === 'highlighted') {
+                        //     $action = $state ? 'highlighted' : 'highlighted';
+                        // }
+
+                        // $this->__log(
+                        //     $action,
+                        //     $id,
+                        //     'Taxonomy ' . $field . ' changed',
+                        //     'Taxonomy ID ' . $id . ' set ' . $field . ' = ' . $state
+                        // );
+
+                        $successCount++;
+                    }
+                }
+            }
+
+            $actionTextMap = [
+                'enabled' => $state ? __('enabled') : __('disabled'),
+                'required' => $state ? __('required') : __('optional'),
+                'highlighted' => $state ? __('highlighted') : __('not highlighted'),
+            ];
+
+            $message = __('%s Taxonomies successfully %s.', $successCount, $actionTextMap[$field]);
+
+            if ($this->_isRest()) {
+                return $this->RestResponse->saveSuccessResponse('Taxonomies', 'massToggle', false, $this->response->type(), $message);
+            }
+            if ($this->request->is('ajax')) {
+                return new CakeResponse([
+                    'body' => json_encode(['saved' => true, 'success' => $message]),
+                    'status' => 200,
+                    'type' => 'json'
+                ]);
+            }
+
+            $this->Flash->success($message);
+            return $this->redirect($this->referer(['action' => 'index']));
+        }
+
+        $this->layout = false;
+
+        $actionTextMap = [
+            'enabled' => $state ? 'enable' : 'disable',
+            'required' => $state ? 'require' : 'make optional',
+            'highlighted' => $state ? 'highlight' : 'remove highlight on',
+        ];
+
+        $urlMap = [
+            'enabled' => $state ? 'massEnable' : 'massDisable',
+            'required' => $state ? 'massRequire' : 'massOptional',
+            'highlighted' => $state ? 'massHighlight' : 'massRemovehighlight',
+        ];
+
+        $this->set('actionText', __($actionTextMap[$field]));
+        $this->set('idArray', $ids);
+        $this->set('state', $state);
+        // The confirmation form carries the list back in Taxonomy.id - a
+        // JSON list in the POST URL is black-holed, see _massActionIdList().
+        $this->request->data['Taxonomy']['id'] = json_encode($ids);
+        $this->set('url', '/taxonomies/' . $urlMap[$field]);
+
+        $this->render('ajax/taxonomyToggleConfirmationForm');
     }
 
 }

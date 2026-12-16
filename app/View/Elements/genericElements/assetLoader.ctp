@@ -21,6 +21,16 @@ $assetTimestamp = function ($url) use (&$timestamps, &$cacheChanged) {
     return null;
 };
 
+// A visitor who is not logged in must not read the version off the asset
+// URLs: they get an opaque token that still changes with it, so the sign-in
+// pages drop a stale script or style like every other page.
+$assetVersion = null;
+if (!empty($me)) {
+    $assetVersion = $queryVersion;
+} elseif (isset($queryVersion)) {
+    $assetVersion = substr(hash('sha256', Configure::read('Security.salt') . '|' . $queryVersion), 0, 12);
+}
+
 $preload = [];
 
 if (!empty($css)) {
@@ -35,15 +45,15 @@ if (!empty($css)) {
         }
 
         $url = $this->Html->assetUrl($path, ['pathPrefix' => $cssBaseUrl, 'ext' => '.css']);
-        if (!empty($me)) {
-            $version = $cachedTimestamp ? $assetTimestamp($url) : null;
-            if (!$version) {
-                $version = $queryVersion;
-            }
+        $version = !empty($me) && $cachedTimestamp ? $assetTimestamp($url) : null;
+        if (!$version) {
+            $version = $assetVersion;
+        }
+        if ($version) {
             $url .= '?v=' . $version;
         }
 
-        echo "<link rel=\"stylesheet\" href=\"$baseurl$url\"";
+        echo "<link rel=\"stylesheet\" href=\"$url\"";
         if (isset($options['media'])) {
             echo " media=\"{$options['media']}\"";
         }
@@ -67,14 +77,14 @@ if (!empty($js)) {
         }
 
         $url = $this->Html->assetUrl($path, ['pathPrefix' => $jsBaseUrl, 'ext' => '.js']);
-        if (!empty($me)) {
-            $version = $cachedTimestamp ? $assetTimestamp($url) : null;
-            if (!$version) {
-                $version = $queryVersion;
-            }
+        $version = !empty($me) && $cachedTimestamp ? $assetTimestamp($url) : null;
+        if (!$version) {
+            $version = $assetVersion;
+        }
+        if ($version) {
             $url .= '?v=' . $version;
         }
-        echo "<script src=\"$baseurl$url\"></script>\n";
+        echo "<script src=\"$url\"></script>\n";
 
         if (!empty($options['preload'])) {
             $preload[$url] = 'script';

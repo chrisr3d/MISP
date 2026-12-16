@@ -55,7 +55,7 @@ class ApacheAuthenticate extends BaseAuthenticate
 
         // Get information user for MISP auth
         $envvar = $this->settings['fields']['envvar'];
-        $mispUsername = $_SERVER[$envvar];
+        $mispUsername = ldap_escape($_SERVER[$envvar], '', LDAP_ESCAPE_FILTER);
 
         // make LDAP request to get user email required for MISP auth
         $ldapdn = Configure::read('ApacheSecureAuth.ldapDN');
@@ -65,20 +65,23 @@ class ApacheAuthenticate extends BaseAuthenticate
         $ldapEmailField = Configure::read('ApacheSecureAuth.ldapEmailField');
 
         // LDAP connection
-        ldap_set_option(NULL, LDAP_OPT_NETWORK_TIMEOUT, Configure::read('ApacheSecureAuth.ldapNetworkTimeout', -1));
+        ldap_set_option(NULL, LDAP_OPT_NETWORK_TIMEOUT, Configure::read('ApacheSecureAuth.ldapNetworkTimeout') ?? -1);
         $ldapconn = ldap_connect(Configure::read('ApacheSecureAuth.ldapServer'))
                 or die('LDAP server connection failed');
 
         // LDAP protocol configuration
         ldap_set_option($ldapconn, LDAP_OPT_PROTOCOL_VERSION, Configure::read('ApacheSecureAuth.ldapProtocol'));
-        ldap_set_option($ldapconn, LDAP_OPT_REFERRALS, Configure::read('ApacheSecureAuth.ldapAllowReferrals', true));
+        ldap_set_option($ldapconn, LDAP_OPT_REFERRALS, Configure::read('ApacheSecureAuth.ldapAllowReferrals') ?? true);
 
-        if (Configure::read('ApacheSecureAuth.starttls', false) == true) {
-            # Default is false, sine STARTTLS support is a new feature
-            # Ignored on ldaps://, but can trigger problems for orgs
-            # using unencrypted LDAP. Loose comparison allows users to
-            # use # true / 1 / etc.
-            ldap_start_tls($ldapconn);
+        // Loose comparison: true / 1 / etc. ldaps:// already runs TLS.
+        if (
+            Configure::read('ApacheSecureAuth.starttls') == true &&
+            stripos(ltrim((string)Configure::read('ApacheSecureAuth.ldapServer')), 'ldaps://') !== 0
+        ) {
+            // A refused StartTLS leaves the connection in clear: never bind on it
+            if (!ldap_start_tls($ldapconn)) {
+                die("LDAP StartTLS failed");
+            }
         }
 
         if ($ldapconn) {
@@ -92,9 +95,9 @@ class ApacheAuthenticate extends BaseAuthenticate
             // example for searchAttribut: '(uuid=ApacheUser)'
             // searchAttribut is a typo left in for backward compatibility
             if (!empty($ldapSearchFilter)) {
-                $filter = '(&' . $ldapSearchFilter . '(' . Configure::read('ApacheSecureAuth.ldapSearchAttribut') . '=' . $_SERVER[$envvar] . '))';
+                $filter = '(&' . $ldapSearchFilter . '(' . Configure::read('ApacheSecureAuth.ldapSearchAttribut') . '=' . $mispUsername . '))';
             } else {
-                $filter = '(' . Configure::read('ApacheSecureAuth.ldapSearchAttribut') . '=' . $_SERVER[$envvar] . ')';
+                $filter = '(' . Configure::read('ApacheSecureAuth.ldapSearchAttribut') . '=' . $mispUsername . ')';
             }
             // example: mail
             $getLdapUserInfo = Configure::read('ApacheSecureAuth.ldapFilter');
@@ -162,7 +165,6 @@ class ApacheAuthenticate extends BaseAuthenticate
                 'org_id' => $org_id,
                 'password' => '',
                 'confirm_password' => '',
-                'authkey' => $userModel->generateAuthKey(),
                 'nids_sid' => 4000000,
                 'newsread' => 0,
                 'role_id' => $roleId,
@@ -180,11 +182,17 @@ class ApacheAuthenticate extends BaseAuthenticate
                 $user['email'] = $mispUsername;
                 $user['org_id'] = $org_id;
                 $user['role_id'] = $roleId;
-                # Reenable user in case it has been disabled
-                $user['disabled'] = 0;
+                $disabled = !empty($user['disabled']);
+                if ($disabled && Configure::read('ApacheSecureAuth.unblock')) {
+                    $user['disabled'] = 0;
+                }
             }
 
             $userModel->save($user, false);
+
+            if (!empty($disabled) && !Configure::read('ApacheSecureAuth.unblock')) {
+                return false;
+            }
         }
 
         return $this->_findUser(

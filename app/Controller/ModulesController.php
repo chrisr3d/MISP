@@ -18,26 +18,23 @@ class ModulesController extends AppController
             throw new MethodNotAllowedException('No module chosen. The request body has to have the module key set.');
         }
         $modname = $data['module'];
-        $module = $this->Module->getEnabledModule($modname, 'hover');
+        $module = $this->Module->getEnabledModule($modname, 'hover', $this->Auth->user());
+        if (!is_array($module)) {
+            throw new MethodNotAllowedException('Module not found or not available.');
+        }
         if (!Configure::read('Plugin.Enrichment_' . $modname . '_enabled')) {
             throw new MethodNotAllowedException('Module not found or not available.');
         }
         if (!$this->Module->canUse($this->Auth->user(), 'Enrichment', $module)) {
             throw new MethodNotAllowedException('Module not found or not available.');
         }
-        $options = array();
-
         // Check module
         if ($module['name'] != $modname) {
             throw new MethodNotAllowedException('Module not found or not available.');
         }
-        if (isset($module['meta']['config'])) {
-            foreach ($module['meta']['config'] as $conf) {
-                $options[$conf] = Configure::read('Plugin.Enrichment_' . $modname . '_' . $conf);
-            }
-        }
-        if (!empty($options)) {
-            $data['config'] = $options;
+        $config = $this->Module->getModuleConfig($module, 'Enrichment', $this->Auth->user());
+        if (!empty($config)) {
+            $data['config'] = $config;
         }
 
         // Query

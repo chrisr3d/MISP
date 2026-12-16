@@ -1,5 +1,6 @@
 <?php
 App::uses('AppController', 'Controller');
+App::uses('Log', 'Model');
 
 /**
  * @property Log $Log
@@ -19,6 +20,15 @@ class LogsController extends AppController
             'Log.id' => 'DESC'
         )
     );
+
+    /** Columns that hold no value of the record a row is about */
+    const NON_VALUE_COLUMNS = [
+        'id', 'created', 'model', 'model_id', 'action', 'user_id', 'email',
+        'org', 'ip',
+    ];
+
+    /** @var array|null */
+    private $readableGuard = null;
 
     public function beforeFilter()
     {
@@ -62,6 +72,43 @@ class LogsController extends AppController
             }
         }
         $filters = array_filter($filters, fn($value) => !empty($value));
+
+        // _harvestParameters() merges every query parameter in, paramArray or
+        // not, so the search term would otherwise be read back as a column name.
+        unset($filters['quickFilter']);
+
+        $access = $this->__orgAdminAccess();
+        if ($access) {
+            $this->Log->restrictValuesTo($access);
+        }
+
+        // Free-text search box: one term, run against the whole index rather
+        // than against the rows of the current page. `email` and `org` are
+        // denormalised onto the log row, so they need no id lookup here.
+        $quickFilter = $this->IndexFilter->quickFilterTerm();
+        $valueColumns = ['title', 'change', 'description'];
+        $like = ['model', 'action', 'email', 'org'];
+        if (!$access) {
+            $like = array_merge($valueColumns, $like);
+        }
+        $quickFilterConditions = $this->IndexFilter->quickFilterConditions($quickFilter, 'Log', [
+            'like' => $like,
+            'numeric' => ['model_id'],
+            'ip_like' => Configure::read('MISP.log_client_ip') ? 'ip' : null,
+        ]);
+        if ($access && !empty($quickFilterConditions)) {
+            $valueConditions = $this->IndexFilter->quickFilterConditions(
+                $quickFilter,
+                'Log',
+                ['like' => $valueColumns]
+            );
+            $quickFilterConditions = ['OR' => [
+                $quickFilterConditions,
+                $this->__readableOnly($access, $valueConditions),
+            ]];
+        }
+        $this->set('quickFilter', $quickFilter);
+
         if ($this->_isRest()) {
             if ($filters === false) {
                 return $exception;
@@ -89,7 +136,24 @@ class LogsController extends AppController
                     }
                 } else if ($filter !== 'limit' && $filter !== 'page'  && $filter !== 'search_token') {
                     $data = array('OR' => $data);
-                    $conditions = $this->Log->generic_add_filter($conditions, $data, 'Log.' . $filter);
+                    $field = 'Log.' . $filter;
+                    if ($this->__searchesValues($access, $filter)) {
+                        $search = $this->Log->generic_add_filter(
+                            [],
+                            $data,
+                            $field
+                        );
+                        $conditions['AND'][] = $this->__readableOnly(
+                            $access,
+                            $search
+                        );
+                    } else {
+                        $conditions = $this->Log->generic_add_filter(
+                            $conditions,
+                            $data,
+                            $field
+                        );
+                    }
                 }
             }
             if (!$this->_isSiteAdmin()) {
@@ -101,6 +165,9 @@ class LogsController extends AppController
                     // users can see their own info
                     $conditions['Log.user_id'] = $this->Auth->user('id');
                 }
+            }
+            if (!empty($quickFilterConditions)) {
+                $conditions['AND'][] = $quickFilterConditions;
             }
             $params = array(
                 'conditions' => $conditions,
@@ -127,6 +194,7 @@ class LogsController extends AppController
             $orgRestriction = $this->Auth->user('Organisation')['name'];
             $conditions['Log.org'] = $orgRestriction;
             $this->paginate['conditions']['AND'][] = $conditions;
+            $this->__restrictSort(self::NON_VALUE_COLUMNS);
         } else {
             // users can see their own info
             $conditions['Log.user_id'] = $this->Auth->user('id');
@@ -135,20 +203,82 @@ class LogsController extends AppController
         if (isset($this->params['named']['filter']) && in_array($this->params['named']['filter'], array_keys($validFilters))) {
             $this->paginate['conditions']['Log.action'] = $validFilters[$this->params['named']['filter']]['values'];
         }
+        // Free-text fields use partial matching (LIKE) for the search
+        $likeFields = ['title', 'change', 'email', 'org', 'description'];
         foreach ($filters as $key => $value) {
             if ($key == 'page' || $key == 'limit' || $key == 'search_token') { // These should not be part of the condition parameter
                 continue;
             }
             if ($key === 'created') {
-                $key = 'created >=';
+                // A date, a delta such as 7d, or a from||to range, as on the REST path above.
+                $times = array_map([$this->Log, 'resolveTimeDelta'], (array)$value);
+                $this->paginate['conditions']['Log.created >='] = date('Y-m-d H:i:s', min($times));
+                if (count($times) > 1) {
+                    $this->paginate['conditions']['Log.created <='] = date('Y-m-d H:i:s', max($times));
+                }
+                continue;
             }
-            if (in_array($key, $paramArray)) {
-                $this->paginate['conditions']["Log.$key"] = $value;
+            $condition = [];
+            if (in_array($key, $likeFields, true) && is_string($value) && $value !== '') {
+                $condition["LOWER(Log.$key) LIKE"] =
+                    '%' . strtolower($value) . '%';
+            } elseif (in_array($key, $paramArray, true)) {
+                $condition["Log.$key"] = $value;
             }
+            if ($condition && $this->__searchesValues($access, $key)) {
+                $this->paginate['conditions']['AND'][] =
+                    $this->__readableOnly($access, $condition);
+                continue;
+            }
+            foreach ($condition as $field => $match) {
+                $this->paginate['conditions'][$field] = $match;
+            }
+        }
+        if (!empty($quickFilterConditions)) {
+            $this->paginate['conditions']['AND'][] = $quickFilterConditions;
         }
         $this->set('validFilters', $validFilters);
         $this->set('filter', $filters);
-        $this->set('data', $this->paginate());
+
+        // Options behind the Action and Model dropdowns. Both come from the
+        // model rather than from a DISTINCT over the table: `logs` is indexed
+        // on its primary key alone, so scanning it to list a dropdown would
+        // cost more than the query the dropdown is there to build.
+        $actions = Log::ACTIONS;
+        sort($actions);
+        $this->set('actions', $actions);
+        $models = $this->Log->searchModelList;
+        sort($models);
+        $this->set('models', $models);
+
+        $data = $this->paginate();
+
+        // If no limit is set, we retrieve the total and set the headerCountApprox flag to true, so the header shows an estimated count
+        $activeFilterKeys = array_diff(array_keys($filters), ['page', 'limit', 'search_token']);
+        if (!empty($activeFilterKeys) || $quickFilter !== '' || isset($this->params['named']['filter'])) {
+            $this->set('headerCount', (int)$this->Log->find('count', [
+                'conditions' => $this->paginate['conditions'],
+                'recursive' => -1,
+            ]));
+            $this->set('headerCountApprox', false);
+        } else {
+            $this->set('headerCount', (int)$this->Log->tableRows());
+            $this->set('headerCountApprox', true);
+        }
+
+        // Light pagination (prev/next only)
+        App::uses('CustomPaginationTool', 'Tools');
+        $curPage = (int)($this->request->params['named']['page'] ?? 1);
+        $pagingOptions = ['page' => $curPage, 'limit' => (int)($this->paginate['limit'] ?? 60)];
+        $paging = (new CustomPaginationTool())->createPaginationRules($data, $pagingOptions, 'Log');
+        if (count($data) >= $pagingOptions['limit']) {
+            $paging['nextPage'] = true;
+            $paging['prevPage'] = $curPage > 1;
+            $paging['current'] = count($data);
+        }
+        $this->request->params['paging']['Log'] = $paging;
+
+        $this->set('data', $data);
         $this->set('paramArray', $paramArray);
         $this->set('passedArgsArray', $passedArgs);
         $this->set('menuData', ['menuList' => 'logs', 'menuItem' => 'index']);
@@ -158,6 +288,67 @@ class LogsController extends AppController
     {
         $this->view = 'index';
         return $this->index();
+    }
+
+    /**
+     * Org admins read their organisation's rows, but the values of a row only
+     * where the record it is about is theirs.
+     *
+     * @return LogTargetAccess|null Null for site admins and plain users
+     */
+    private function __orgAdminAccess()
+    {
+        if ($this->_isSiteAdmin() || !$this->_isAdmin()) {
+            return null;
+        }
+        App::uses('LogTargetAccess', 'Tools');
+        return new LogTargetAccess($this->Auth->user());
+    }
+
+    /**
+     * @param LogTargetAccess|null $access
+     * @param string $column A filter's column, as the request named it
+     * @return bool True when the filter may reach a value $access can hide
+     */
+    private function __searchesValues($access, $column)
+    {
+        return $access !== null &&
+            !in_array($column, self::NON_VALUE_COLUMNS, true);
+    }
+
+    /**
+     * @param LogTargetAccess $access
+     * @param array $condition A search on the values of a row
+     * @return array The search, matching only rows whose values are readable
+     */
+    private function __readableOnly(LogTargetAccess $access, array $condition)
+    {
+        if ($this->readableGuard === null) {
+            $this->readableGuard = $access->readableCondition('Log');
+        }
+        return ['AND' => [$condition, $this->readableGuard]];
+    }
+
+    /**
+     * Drop a requested sort on any other column: the order of the rows
+     * would otherwise tell what a hidden value sorts next to.
+     *
+     * @param string[] $columns
+     * @return void
+     */
+    private function __restrictSort(array $columns)
+    {
+        $named = $this->request->params['named'] ?? [];
+        if (!isset($named['sort'])) {
+            return;
+        }
+        $sort = preg_replace('/^Log\./', '', (string)$named['sort']);
+        if (!in_array($sort, $columns, true)) {
+            unset(
+                $this->request->params['named']['sort'],
+                $this->request->params['named']['direction']
+            );
+        }
     }
 
     // Shows a minimalistic history for the currently selected event
@@ -281,76 +472,15 @@ class LogsController extends AppController
         $this->set('mayModify', $mayModify);
     }
 
-    public function search()
-    {
-        $this->set('orgRestriction', $this->_isSiteAdmin() ? false : $this->Auth->user('Organisation')['name']);
-        $models = $this->Log->searchModelList;
-        sort($models);
-        $models = array('' => 'ALL') + $this->_arrayToValuesIndexArray($models);
-        $actions = array('' => 'ALL') + $this->_arrayToValuesIndexArray($this->Log->validate['action']['rule'][1]);
-        $this->set('dropdownData', [
-            'model' => $models,
-            'actions' => $actions
-
-        ]);
-        $this->set('models', $models);
-        $this->set('fieldDesc', [
-            'email' => __('The e-mail address of the user that triggered the log entry.'),
-            'org' => __('The organisation name of the user that triggered the log entry (at the time when the entry was added).'),
-            'model' => __('The log entry\'s target object type. When a modification to a user is made, this would be "User".'),
-            'model_id' => __('The log entry\'s target object ID. When a modification to a specific attribute is made, this would be the Attribute\'s local ID.'),
-            'from' => __('Format is YYYY-MM-DD'),
-            'to' => __('Format is YYYY-MM-DD')
-        ]);
-        $this->set('menuData', ['menuList' => 'logs', 'menuItem' => 'search']);
-    }
-
-    private function __buildSearchConditions($filters)
-    {
-        $conditions = array();
-        if (isset($filters['email']) && !empty($filters['email'])) {
-            $conditions['LOWER(Log.email) LIKE'] = '%' . strtolower($filters['email']) . '%';
-        }
-        if (isset($filters['org']) && !empty($filters['org'])) {
-            $conditions['LOWER(Log.org) LIKE'] = '%' . strtolower($filters['org']) . '%';
-        }
-        if ($filters['action'] != 'ALL' && $filters['action'] !== null) {
-            $conditions['Log.action'] = $filters['action'];
-        }
-        if ($filters['model'] != '') {
-            $conditions['Log.model'] = $filters['model'];
-        }
-        if ($filters['model_id'] != '') {
-            $conditions['Log.model_id'] = $filters['model_id'];
-        }
-        if (isset($filters['title']) && !empty($filters['title'])) {
-            $conditions['LOWER(Log.title) LIKE'] = '%' . strtolower($filters['title']) . '%';
-        }
-        if (isset($filters['change']) && !empty($filters['change'])) {
-            $conditions['LOWER(Log.change) LIKE'] = '%' . strtolower($filters['change']) . '%';
-        }
-        foreach (['from' => '>=', 'to' => '<='] as $keyword => $operator) {
-            if (!empty($filters[$keyword])) {
-                $date = $filters[$keyword];
-                if (!empty($filters[$keyword . '_time'])) {
-                    $date .= ' ' . $filters[$keyword . '_time'];
-                } else {
-                    $date .= ' ' . ($keyword == 'from' ? '00:00:00': '23:59:59');
-                }
-                $conditions['Log.created ' . $operator] = $date;
-            }
-        }
-        if (Configure::read('MISP.log_client_ip') && isset($filters['ip']) && !empty($filters['ip'])) {
-            $conditions['Log.ip LIKE'] = '%' . $filters['ip'] . '%';
-        }
-        return $conditions;
-    }
-
     public function returnDates($org = 'all')
     {
         if (!$this->Auth->user('Role')['perm_sharing_group'] && !empty(Configure::read('Security.hide_organisation_index_from_users'))) {
-            if ($org !== 'all' && $org !== $this->Auth->user('Organisation')['name']) {
-                throw new MethodNotAllowedException('Invalid organisation.');
+            if ($org !== 'all') {
+                $this->loadModel('Organisation');
+                $requested = $this->Organisation->fetchOrg($org);
+                if (empty($requested) || (int)$requested['id'] !== (int)$this->Auth->user('org_id')) {
+                    throw new MethodNotAllowedException('Invalid organisation.');
+                }
             }
         }
         $data = $this->Log->returnDates($org);
@@ -358,47 +488,4 @@ class LogsController extends AppController
         $this->set('_serialize', 'data');
     }
 
-    public function pruneUpdateLogs()
-    {
-        if (!$this->request->is('post')) {
-            //throw new MethodNotAllowedException('This functionality is only accessible via POST requests');
-        }
-        $this->Log->pruneUpdateLogsRouter($this->Auth->user());
-        if (Configure::read('MISP.background_jobs')) {
-            $this->Flash->success('The pruning job is queued.');
-        } else {
-            $this->Flash->success('The pruning is complete.');
-        }
-        $this->redirect($this->referer());
-    }
-
-    public function testForStolenAttributes()
-    {
-        $logs = $this->Log->find('list', array(
-            'recursive' => -1,
-            'conditions' => array(
-                'Log.model' => 'Attribute',
-                'Log.action' => 'edit'
-            ),
-            'fields' => array('Log.title')
-        ));
-        $ids = array();
-        foreach ($logs as $log) {
-            preg_match('/Attribute \(([0-9]+?)\)/', $log, $attribute_id);
-            preg_match('/Event \(([0-9]+?)\)/', $log, $event_id);
-            if (!isset($attribute_id[1])) {
-                continue;
-            }
-            if (empty($ids[$attribute_id[1]]) || !in_array($event_id[1], $ids[$attribute_id[1]])) {
-                $ids[$attribute_id[1]][] = $event_id[1];
-            }
-        }
-        $issues = array();
-        foreach ($ids as $aid => $eids) {
-            if (count($eids) > 1) {
-                $issues[$aid] = $eids;
-            }
-        }
-        $this->set('issues', $issues);
-    }
 }

@@ -1,0 +1,40 @@
+{
+    "uuid": "7701d271-fd42-45fd-b680-b5b137a96fe3",
+    "name": "Risk & Reporting",
+    "description": "For an analyst who will be asked to explain the number. It keeps the shipped default's points and changes what the page shows first, so a band read here is the instance's band - with one exception: it grades GreyNoise B, so a GreyNoise answer counts here and not under the default.",
+    "version": 11,
+    "extends": "default-v1",
+    "parameters": {
+        "reference": {
+            "module_trust": {
+                "greynoise": "B"
+            }
+        },
+        "enrichment": {
+            "shapes": [
+                "vulnerability",
+                "reputation",
+                "geolocation",
+                "network-ownership",
+                "resolution-timeline"
+            ]
+        },
+        "context": {
+            "taxonomies": {
+                "pinned": [
+                    "tlp",
+                    "admiralty-scale",
+                    "estimative-language"
+                ]
+            },
+            "galaxies": {
+                "preferred": [
+                    "sector",
+                    "country",
+                    "branded-vulnerability",
+                    "threat-actor"
+                ]
+            }
+        }
+    }
+}

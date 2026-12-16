@@ -32,7 +32,7 @@ class GalaxyClusterBlocklistsController extends AppController
                 'cluster_orgc' => $this->params['named']['searchall']
             );
         }
-        $this->set('passedArgs', json_encode($passedArgs));
+        $this->set('passedArgs', JsonTool::encodeForScript($passedArgs));
         $this->set('passedArgsArray', $passedArgsArray);
         return $this->BlockList->index($this->_isRest(), $params);
     }
@@ -40,13 +40,28 @@ class GalaxyClusterBlocklistsController extends AppController
     public function add()
     {
         $this->set('action', 'add');
-        return $this->BlockList->add($this->_isRest());
+        $response = $this->BlockList->add($this->_isRest());
+        if ($this->_isRest()) {
+            return $response;
+        }
+        $this->layout = false;
+        $this->render('add');
     }
 
     public function edit($id)
     {
         $this->set('action', 'edit');
-        return $this->BlockList->edit($this->_isRest(), $id);
+        $response = $this->BlockList->edit($this->_isRest(), $id);
+        if ($this->_isRest()) {
+            return $response;
+        }
+        $this->layout = false;
+        $this->render('add');
+    }
+
+    public function deleteSelection($id = null)
+    {
+        return $this->BlockList->deleteSelection($this->_isRest(), $id);
     }
 
     public function delete($id)
@@ -61,43 +76,5 @@ class GalaxyClusterBlocklistsController extends AppController
             $id = $entry['GalaxyClusterBlocklist']['id'];
         }
         return $this->BlockList->delete($this->_isRest(), $id);
-    }
-
-    public function massDelete()
-    {
-        if ($this->request->is('post') || $this->request->is('put')) {
-            if (!isset($this->request->data['GalaxyClusterBlocklist'])) {
-                $this->request->data = array('GalaxyClusterBlocklist' => $this->request->data);
-            }
-            $ids = $this->request->data['GalaxyClusterBlocklist']['ids'];
-            $cluster_ids = json_decode($ids, true);
-            if (empty($cluster_ids)) {
-                throw new NotFoundException(__('Invalid cluster IDs.'));
-            }
-            $result = $this->GalaxyClusterBlocklist->deleteAll(array('GalaxyClusterBlocklist.id' => $cluster_ids));
-            if ($result) {
-                if ($this->_isRest()) {
-                    return $this->RestResponse->saveSuccessResponse('GalaxyClusterBlocklist', 'Deleted', $ids, $this->response->type());
-                } else {
-                    $this->Flash->success('Blocklist entry removed');
-                    $this->redirect(array('controller' => 'GalaxyClusterBlocklist', 'action' => 'index'));
-                }
-            } else {
-                $error = __('Failed to delete GalaxyCluster from GalaxyClusterBlocklist. Error: ') . PHP_EOL . h($result);
-                if ($this->_isRest()) {
-                    return $this->RestResponse->saveFailResponse('GalaxyClusterBlocklist', 'Deleted', false, $error, $this->response->type());
-                } else {
-                    $this->Flash->error($error);
-                    $this->redirect(array('controller' => 'galaxyClusterBlocklists', 'action' => 'index'));
-                }
-            }
-        } else {
-            $ids = json_decode($this->request->query('ids'), true);
-            if (empty($ids)) {
-                throw new NotFoundException(__('Invalid cluster IDs.'));
-
-            }
-            $this->set('cluster_ids', $ids);
-        }
     }
 }

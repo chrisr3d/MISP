@@ -66,7 +66,8 @@ class Sighting extends AppModel
     public $validFormats = array(
         'json' => array('json', 'JsonExport', 'json'),
         'xml' => array('xml', 'XmlExport', 'xml'),
-        'csv' => array('csv', 'CsvExport', 'csv')
+        'csv' => array('csv', 'CsvExport', 'csv'),
+        'xlsx' => array('xlsx', 'XlsxExport', 'xlsx')
     );
 
     public function beforeValidate($options = array())
@@ -184,7 +185,8 @@ class Sighting extends AppModel
             }
 
             $orgId = 0;
-            if (isset($sighting['Organisation'])) {
+            // Only sync users and site admins record sightings on behalf of other organisations
+            if (isset($sighting['Organisation']) && (!empty($user['Role']['perm_sync']) || !empty($user['Role']['perm_site_admin']))) {
                 if (isset($existingOrganisations[$sighting['Organisation']['uuid']])) {
                     $orgId = $existingOrganisations[$sighting['Organisation']['uuid']];
                 } else {
@@ -193,7 +195,7 @@ class Sighting extends AppModel
             } else if (isset($user['org_id'])) {
                 $orgId = $user['org_id'];
             }
-            unset($sighting['id']);
+            unset($sighting['id'], $sighting[$this->alias]);
 
             $sighting['org_id'] = $orgId;
             $sighting['event_id'] = $eventId;
@@ -302,9 +304,10 @@ class Sighting extends AppModel
     {
         $sighting = $this->find('first', array(
             'recursive' => -1,
+            'valueKeys' => ['value'],
             'contain' => array(
                 'Attribute' => array(
-                    'fields' => array('Attribute.value', 'Attribute.id', 'Attribute.uuid', 'Attribute.type', 'Attribute.category', 'Attribute.to_ids')
+                    'fields' => array('Attribute.value1_id', 'Attribute.value2_id', 'Attribute.id', 'Attribute.uuid', 'Attribute.type', 'Attribute.category', 'Attribute.to_ids')
                 ),
                 'Event' => array(
                     'fields' => ['Event.id', 'Event.uuid', 'Event.orgc_id', 'Event.org_id', 'Event.info'],
@@ -410,6 +413,9 @@ class Sighting extends AppModel
             ],
             'order' => 'Sighting.id'
         ]);
+        if ($user['Role']['perm_site_admin']) {
+            return $sightings;
+        }
         foreach ($sightings as $k => $sighting) {
             $attribute = $attributesKeyed[$sighting['Sighting']['attribute_id']];
             $ownEvent = $attribute['Event']['org_id'] == $userOrgId;
@@ -435,9 +441,10 @@ class Sighting extends AppModel
     /**
      * @param array $user
      * @param array $attributes Attributes with `Attribute.id`, `Event.id` and `Event.org_id` fields
+     * @param array $reporterCache isReporter results keyed by event ID, shared across chunks
      * @return array
      */
-    private function createConditionsByAttributes(array $user, array $attributes)
+    private function createConditionsByAttributes(array $user, array $attributes, array &$reporterCache = [])
     {
         $sightingsPolicy = $this->sightingsPolicy();
 
@@ -461,23 +468,52 @@ class Sighting extends AppModel
             }
         }
 
-        // Create conditions for merged attributes
+        // Create conditions for merged attributes. Under every policy the per event conditions collapse to at most
+        // two distinct shapes (no org filter for own events, one fixed org filter for foreign events), so group the
+        // attribute IDs by shape instead of emitting one `OR` branch per event - a chunk spanning thousands of events
+        // would otherwise produce thousands of `OR` branches, which is much slower than a single large `IN` list.
         $hostOrgId = Configure::read('MISP.host_org_id');
-        $conditions = [];
+        $unfilteredIds = []; // attribute IDs that need no org filter
+        $orgFilteredIds = []; // attribute IDs that need the org filter below
+        $orgFilter = null;
         foreach ($attributesByEventId as $eventId => $eventAttributes) {
-            $attributeConditions = ['Sighting.attribute_id' => $eventAttributes['ids']];
+            $filtered = false;
             if (!$eventAttributes['ownEvent']) {
                 if ($sightingsPolicy === self::SIGHTING_POLICY_EVENT_OWNER) {
-                    $attributeConditions['Sighting.org_id'] = $userOrgId;
+                    $orgFilter = $userOrgId;
+                    $filtered = true;
                 } else if ($sightingsPolicy === self::SIGHTING_POLICY_SIGHTING_REPORTER) {
-                    if (!$this->isReporter($eventId, $userOrgId)) {
+                    if (!isset($reporterCache[$eventId])) {
+                        $reporterCache[$eventId] = $this->isReporter($eventId, $userOrgId);
+                    }
+                    if (!$reporterCache[$eventId]) {
                         continue; // skip event
                     }
                 } else if ($sightingsPolicy === self::SIGHTING_POLICY_HOST_ORG) {
-                    $attributeConditions['Sighting.org_id'] = [$userOrgId, $hostOrgId];
+                    $orgFilter = [$userOrgId, $hostOrgId];
+                    $filtered = true;
                 }
             }
-            $conditions['OR'][] = $attributeConditions;
+            if ($filtered) {
+                foreach ($eventAttributes['ids'] as $id) {
+                    $orgFilteredIds[] = $id;
+                }
+            } else {
+                foreach ($eventAttributes['ids'] as $id) {
+                    $unfilteredIds[] = $id;
+                }
+            }
+        }
+
+        $conditions = [];
+        if (!empty($unfilteredIds)) {
+            $conditions['OR'][] = ['Sighting.attribute_id' => $unfilteredIds];
+        }
+        if (!empty($orgFilteredIds)) {
+            $conditions['OR'][] = [
+                'Sighting.attribute_id' => $orgFilteredIds,
+                'Sighting.org_id' => $orgFilter,
+            ];
         }
         return $conditions;
     }
@@ -499,7 +535,7 @@ class Sighting extends AppModel
         $conditions = [];
         foreach ($events as $event) {
             $eventCondition = ['Sighting.event_id' => $event['Event']['id']];
-            $ownEvent = $user['Role']['perm_site_admin'] || $event['Event']['org_id'] == $user['org_id'];
+            $ownEvent = $user['Role']['perm_site_admin'] || (!empty($event['Event']['org_id']) && $event['Event']['org_id'] == $user['org_id']);
             if (!$ownEvent) {
                 if ($sightingsPolicy === self::SIGHTING_POLICY_EVENT_OWNER) {
                     $eventCondition['Sighting.org_id'] = $user['org_id'];
@@ -733,6 +769,56 @@ class Sighting extends AppModel
     }
 
     /**
+     * Bulk variant of `attachToEvent` for a whole batch of attributes. Instead of running two queries per attribute,
+     * sightings for all provided attributes are fetched with a few grouped queries.
+     *
+     * @param array $attributes Attributes with `Attribute.id`, `Attribute.uuid`, `Event.id` and `Event.org_id` fields
+     * @param array $user
+     * @param bool $forSync
+     * @return array Sightings grouped by attribute ID
+     */
+    public function attachToAttributes(array $attributes, array $user, $forSync = false)
+    {
+        if (empty($attributes)) {
+            return [];
+        }
+
+        $attributeUuids = [];
+        foreach ($attributes as $attribute) {
+            $attributeUuids[$attribute['Attribute']['id']] = $attribute['Attribute']['uuid'];
+        }
+
+        $sightings = [];
+        $reporterCache = []; // memoize isReporter per event ID across chunks
+        // Chunk attributes to keep the generated `IN` conditions reasonably sized
+        foreach (array_chunk($attributes, 5000) as $chunk) {
+            $conditions = $this->createConditionsByAttributes($user, $chunk, $reporterCache);
+            if (empty($conditions)) {
+                continue; // user is not allowed to see any sighting for this chunk
+            }
+            $chunkSightings = $this->find('all', [
+                'conditions' => $conditions,
+                'recursive' => -1,
+            ]);
+            foreach ($chunkSightings as $sighting) {
+                $sighting['Sighting']['attribute_uuid'] = $attributeUuids[$sighting['Sighting']['attribute_id']];
+                $sightings[] = $sighting;
+            }
+        }
+        if (empty($sightings)) {
+            return [];
+        }
+
+        $sightings = $this->attachOrgToSightings($sightings, $user, $forSync);
+
+        $grouped = [];
+        foreach ($sightings as $sighting) {
+            $grouped[$sighting['attribute_id']][] = $sighting;
+        }
+        return $grouped;
+    }
+
+    /**
      * @param array $event Just 'Event' object is enough
      * @param array $user
      * @param array|int|null $attribute Attribute model or attribute ID
@@ -779,7 +865,7 @@ class Sighting extends AppModel
             // `array_column` is much faster than find('list')
             $attributeUuids = array_column(array_column($attributeUuids, 'Attribute'), 'uuid', 'id');
             foreach ($sightings as $k => $sighting) {
-                $sighting['Sighting']['attribute_uuid'] = $attributeUuids[$sighting['Sighting']['attribute_id']];
+                $sighting['Sighting']['attribute_uuid'] = $attributeUuids[$sighting['Sighting']['attribute_id']] ?? null;
                 $sightings[$k] = $sighting;
             }
             unset($attributeUuids);
@@ -827,13 +913,14 @@ class Sighting extends AppModel
                 $values = array($values);
             }
             if (empty($filters)) {
-                foreach ($values as $value) {
-                    foreach (array('value1', 'value2') as $field) {
-                        $conditions['OR'][] = array(
-                            'Attribute.' . $field => $value
-                        );
-                    }
-                }
+                // Lists rather than a condition per value, resolved in one statement
+                $terms = array_values(array_filter($values, function ($value) {
+                    return is_string($value) || is_int($value) || is_float($value);
+                }));
+                $conditions['OR'] = array(
+                    'Attribute.value1' => $terms,
+                    'Attribute.value2' => $terms,
+                );
             }
         }
         $attributes = [];
@@ -843,8 +930,13 @@ class Sighting extends AppModel
                 'fields' => ['Attribute.id', 'Attribute.event_id'],
             ]);
         } else {
-            $filters['value'] = $values;
+            if (!empty($values)) {
+                $filters['value'] = $values;
+            }
             $params = $this->Attribute->restSearch($user, 'json', $filters, true);
+            if (!empty($conditions)) {
+                $params['conditions'] = ['AND' => [$params['conditions'], $conditions]];
+            }
             $attributes = $this->Attribute->fetchAttributes($user, $params);
         }
         if (empty($attributes)) {
@@ -883,33 +975,6 @@ class Sighting extends AppModel
             }
         }
         return $sightingsAdded;
-    }
-
-    public function handleStixSighting($data)
-    {
-        $randomFileName = $this->generateRandomFileName();
-        $tempFile = new File(APP . "files" . DS . "scripts" . DS . "tmp" . DS . $randomFileName, true, 0644);
-
-        // save the json_encoded event(s) to the temporary file
-        if (!$tempFile->write($data)) {
-            return array('success' => 0, 'message' => 'Could not write the Sightings file to disk.');
-        }
-        $tempFile->close();
-        $scriptFile = APP . "files" . DS . "scripts" . DS . "stixsighting2misp.py";
-        // Execute the python script and point it to the temporary filename
-        $result = ProcessTool::execute([ProcessTool::pythonBin(), $scriptFile, $randomFileName]);
-        // The result of the script will be a returned JSON object with 2 variables: success (boolean) and message
-        // If success = 1 then the temporary output file was successfully written, otherwise an error message is passed along
-        $result = json_decode($result, true);
-
-        if ($result['success'] == 1) {
-            $file = new File(APP . "files" . DS . "scripts" . DS . "tmp" . DS . $randomFileName . ".out");
-            $result['data'] = $file->read();
-            $file->close();
-            $file->delete();
-        }
-        $tempFile->delete();
-        return $result;
     }
 
     /**
@@ -981,6 +1046,9 @@ class Sighting extends AppModel
             'Sighting.' . $context . '_id' => $objectIds
         );
         if ($orgId) {
+            if (!$this->orgFilterAllowed($user, $orgId)) {
+                return [];
+            }
             $conditions[] = array('Sighting.org_id' => $orgId);
         }
         if ($sightingsType !== false) {
@@ -1040,6 +1108,21 @@ class Sighting extends AppModel
             }
         }
         return $sightings;
+    }
+
+    /**
+     * With anonymised sightings, a filter on another organisation would name
+     * the reporter of what it returns.
+     *
+     * @param array $user
+     * @param int|string|null $orgId
+     * @return bool
+     */
+    private function orgFilterAllowed(array $user, $orgId)
+    {
+        return !Configure::read('Plugin.Sightings_anonymise') ||
+            !empty($user['Role']['perm_site_admin']) ||
+            $orgId == $user['org_id'];
     }
 
      /**
@@ -1117,12 +1200,13 @@ class Sighting extends AppModel
             if (!is_array($filters['org_id'])) {
                 $filters['org_id'] = array($filters['org_id']);
             }
-            foreach ($filters['org_id'] as $k => $org_id) {
+            foreach ($filters['org_id'] as $org_id) {
                 $negation = false;
                 if (is_string($org_id) && $org_id[0] === '!') {
                     $negation = true;
                     $org_id = substr($org_id, 1);
                 }
+                $temp = -1;
                 if (Validation::uuid($org_id)) {
                     $org = $this->Organisation->find('first', array(
                         'conditions' => array('Organisation.uuid' => $org_id),
@@ -1132,6 +1216,14 @@ class Sighting extends AppModel
                     if (!empty($org)) {
                         $temp = $org['Organisation']['id'];
                     }
+                } elseif (is_numeric($org_id)) {
+                    $temp = (int)$org_id;
+                }
+                if (!$this->orgFilterAllowed($user, $temp)) {
+                    if ($negation) {
+                        continue;
+                    }
+                    $temp = -1;
                 }
                 if ($negation) {
                     $conditions['Sighting.org_id NOT IN'][] = $temp;
@@ -1240,7 +1332,11 @@ class Sighting extends AppModel
             }
         }
 
-        $tmpfile->write($exportTool->footer($exportToolParams));
+        $footer = $exportTool->footer($exportToolParams);
+        if ($footer instanceof TmpFileTool) {
+            return $footer; // export built the whole file itself
+        }
+        $tmpfile->write($footer);
         return $tmpfile;
     }
 
@@ -1268,12 +1364,15 @@ class Sighting extends AppModel
 
         // Fetch attributes IDs and event IDs
         $attributesToTransform = $this->Attribute->fetchAttributesSimple($user, [
-            'conditions' => ['Attribute.uuid' => array_unique(array_column($sightings, 'attribute_uuid'))],
-            'fields' => ['Attribute.id', 'Attribute.uuid', 'Attribute.event_id'],
+            'conditions' => [
+                'Attribute.uuid' => array_unique(array_column($sightings, 'attribute_uuid')),
+                'Attribute.event_id' => $event['Event']['id'],
+            ],
+            'fields' => ['Attribute.id', 'Attribute.uuid'],
         ]);
         $attributes = [];
         foreach ($attributesToTransform as $attribute) {
-            $attributes[$attribute['Attribute']['uuid']] = [$attribute['Attribute']['id'], $attribute['Attribute']['event_id']];
+            $attributes[$attribute['Attribute']['uuid']] = $attribute['Attribute']['id'];
         }
 
         $toSave = [];
@@ -1286,7 +1385,7 @@ class Sighting extends AppModel
             }
             $existingSighting[$s['uuid']] = true; // just to be sure that there are no sightings with duplicated UUID
 
-            list($attributeId, $eventId) = $attributes[$s['attribute_uuid']];
+            $attributeId = $attributes[$s['attribute_uuid']];
 
             if ($s['type'] === '2') {
                 // remove existing expiration by the same org if it exists
@@ -1311,7 +1410,7 @@ class Sighting extends AppModel
 
             $toSave[] = [
                 'attribute_id' => $attributeId,
-                'event_id' => $eventId,
+                'event_id' => $event['Event']['id'],
                 'org_id' => $saveOnBehalfOf === false ? $user['org_id'] : $saveOnBehalfOf,
                 'date_sighting' => $s['date_sighting'],
                 'type' => $s['type'],
@@ -1451,6 +1550,24 @@ class Sighting extends AppModel
             }
         }
         unset($remoteEvents, $localEvents);
+        if (empty($eventUuids)) {
+            return 0;
+        }
+
+        $server = $serverSync->server();
+        if (!isset($server['RemoteOrg'])) {
+            $remoteOrg = $this->Event->Orgc->find('first', [
+                'recursive' => -1,
+                'conditions' => ['Orgc.id' => $server['Server']['remote_org_id']],
+                'fields' => ['Orgc.id', 'Orgc.uuid'],
+            ]);
+            $server['RemoteOrg'] = $remoteOrg ? $remoteOrg['Orgc'] : [];
+        }
+        foreach (array_keys($eventUuids) as $eventUuid) {
+            if (!$this->Event->syncedWithServer($eventUuid, $server, $user)) {
+                unset($eventUuids[$eventUuid]);
+            }
+        }
         if (empty($eventUuids)) {
             return 0;
         }
@@ -1630,7 +1747,7 @@ class Sighting extends AppModel
      */
     public function getMaximumRange()
     {
-        $rangeInDays = Configure::read('MISP.Sightings_range');
+        $rangeInDays = Configure::read('Plugin.Sightings_range');
         $rangeInDays = (!empty($rangeInDays) && is_numeric($rangeInDays)) ? $rangeInDays : 365;
         return strtotime("-$rangeInDays days");
     }
@@ -1683,6 +1800,124 @@ class Sighting extends AppModel
     }
 
     /**
+     * `Plugin.Sightings_policy` as SQL, for a query that has already
+     * joined `Sighting` and `Event`.
+     *
+     * **The same four branches `createConditionsByAttributes` applies,
+     * expressed without the attribute id set.** That method is the
+     * reference and it works from fetched rows: it groups the
+     * attributes by event, decides ownership per event in PHP, and
+     * emits one `OR` arm per event naming that event's attribute ids.
+     * Exact, and bounded by however many attributes the caller
+     * materialised — which is the whole problem for a value like `443`,
+     * whose 48,255 occurrences would have to be read before its
+     * sightings could be counted.
+     *
+     * Every branch turns out to be expressible as a predicate over the
+     * joined rows instead, because each is a statement about the
+     * *event* rather than about the attribute:
+     *
+     * | Policy | The rule | As a predicate |
+     * |---|---|---|
+     * | `EVERYONE`, or a site admin | everything | no condition |
+     * | `EVENT_OWNER` | own events, plus your own reports elsewhere | `Event.orgc_id = you OR Sighting.org_id = you` |
+     * | `HOST_ORG` | the same, plus the host org's reports | `Event.orgc_id = you OR Sighting.org_id IN (you, host)` |
+     * | `SIGHTING_REPORTER` | own events, plus every report on an event you have reported on | `Event.orgc_id = you OR EXISTS (a sighting of yours on that event)` |
+     *
+     * The `EXISTS` is `isReporter` as a subquery rather than as a query
+     * per event — the same `(event_id, org_id)` lookup, evaluated by
+     * the database against the rows it is already visiting.
+     *
+     * **`orgc_id`, and MISP does not agree with itself about that.**
+     * The two implementations of this policy compare *own event*
+     * against different columns: `createConditionsByAttributes` uses
+     * `Event.org_id`, the owner, while `listSightings` builds its
+     * `$eventOwnerOrgIdList` from `Event.orgc_id`, the creator, and
+     * uses it in both of its branches. The two differ on any synced
+     * event, which is most of them on a connected instance. This
+     * follows `listSightings` because that is the method whose answer
+     * the Value Intelligence's Sightings tab renders, and a count on the
+     * page frame that disagreed with the panel it links to would be the
+     * cross-panel contradiction this feature keeps being bitten by.
+     * The discrepancy is MISP's own and is left where it is rather than
+     * picked a winner for from here.
+     *
+     * **This grants nothing on its own.** It is the sighting half of
+     * the visibility rule; the attribute half is the caller's
+     * `MispAttribute::buildConditions($user)`, and a caller that omits
+     * that would count sightings on attributes the reader cannot see.
+     * `Value::sightingCountsFor` is the one caller and applies both.
+     *
+     * @param array $user
+     * @param string $ownColumn The column that makes an event the reader's own;
+     *      `Event.org_id` agrees with eventsStatistic(), the event page's count
+     * @return array Conditions, empty where the reader may see all
+     */
+    public function visibilityConditions(array $user, $ownColumn = 'Event.orgc_id')
+    {
+        $policy = $this->sightingsPolicy();
+        if ($policy === self::SIGHTING_POLICY_EVERYONE
+            || !empty($user['Role']['perm_site_admin'])
+        ) {
+            return array();
+        }
+        $orgId = (int)$user['org_id'];
+        $own = array($ownColumn => $orgId);
+        if ($policy === self::SIGHTING_POLICY_SIGHTING_REPORTER) {
+            return array('OR' => array(
+                $own,
+                'EXISTS (SELECT 1 FROM sightings reporter'
+                    . ' WHERE reporter.event_id = Event.id'
+                    . ' AND reporter.org_id = ' . $orgId . ')',
+            ));
+        }
+        $orgs = array($orgId);
+        if ($policy === self::SIGHTING_POLICY_HOST_ORG) {
+            $orgs[] = (int)Configure::read('MISP.host_org_id');
+        }
+        return array('OR' => array(
+            $own,
+            array('Sighting.org_id' => $orgs),
+        ));
+    }
+
+    /**
+     * Sightings and false positives per event that the reader may see, counted
+     * as eventsStatistic() counts them for the event page.
+     *
+     * @param array $user
+     * @param array $eventIds
+     * @return array event id => count, absent where there is none
+     */
+    public function countForEvents(array $user, array $eventIds)
+    {
+        if (empty($eventIds)) {
+            return [];
+        }
+        $conditions = [
+            'Sighting.event_id' => $eventIds,
+            'Sighting.type' => array_keys(array_intersect(self::TYPE, ['sighting', 'false-positive'])),
+        ];
+        $policy = $this->visibilityConditions($user, 'Event.org_id');
+        if (!empty($policy)) {
+            $conditions['AND'][] = $policy;
+        }
+        $counts = $this->find('all', [
+            'fields' => ['Sighting.event_id', 'COUNT(Sighting.id) AS count'],
+            'conditions' => $conditions,
+            'joins' => [[
+                'table' => 'events',
+                'alias' => 'Event',
+                'type' => 'INNER',
+                'conditions' => ['Event.id = Sighting.event_id'],
+            ]],
+            'group' => ['Sighting.event_id'],
+            'recursive' => -1,
+        ]);
+        return array_map('intval', Hash::combine($counts, '{n}.Sighting.event_id', '{n}.0.count'));
+    }
+
+    /**
      * Reduce memory usage by not fetching organisation object for every sighting but just once. Then organisation
      * object will be deduplicated in memory.
      *
@@ -1720,11 +1955,8 @@ class Sighting extends AppModel
 
     private function dateVirtualColumn()
     {
-        if ($this->isMysql()) {
-            return 'DATE(FROM_UNIXTIME(Sighting.date_sighting))';
-        } else {
-            return "to_char(date(to_timestamp(Sighting.date_sighting)), 'YYYY-MM-DD')"; // PostgreSQL
-        }
+        $dialect = $this->getSqlDialect();
+        return $dialect->dateOf($dialect->fromUnixtime('Sighting.date_sighting'));
     }
 
     /**

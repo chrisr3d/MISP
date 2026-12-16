@@ -129,7 +129,7 @@
 <script type="text/javascript">
     var lastPage = 4;
     var organisations = [];
-    var orgids = ['<?php echo h($user['Organisation']['id'])?>'];
+    var orgids = [];
     var servers = [];
     var serverids = [0];
     <?php
@@ -149,7 +149,7 @@
                     $server_json = json_encode([
                         'id' => $s['server_id'],
                         'name' => 'Local instance',
-                        'url' => empty(Configure::read('MISP.external_baseurl')) ? h(Configure::read('MISP.baseurl')) : h(Configure::read('MISP.external_baseurl')),
+                        'url' => empty(Configure::read('MISP.external_baseurl')) ? h(Configure::read('MISP.baseurl') ?: rtrim(Router::url('/', true), '/')) : h(Configure::read('MISP.external_baseurl')),
                         'all_orgs' => $s['all_orgs'] ? 1 : 0,
                         'removable' => 0
                     ]);

@@ -17,9 +17,9 @@ class AuditLogsController extends AppController
     /** @var string[] */
     private $models = [
         'Attribute',
-        'Allowedlist',
         'AnalystDataBlocklist',
         'AuthKey',
+        'Bookmark',
         'Cerebrate',
         'CorrelationExclusion',
         'CryptographicKey',
@@ -34,7 +34,6 @@ class AuditLogsController extends AppController
         'ObjectTemplate',
         'Organisation',
         'OrgBlocklist',
-        'Post',
         'Regexp',
         'Role',
         'Server',
@@ -52,8 +51,6 @@ class AuditLogsController extends AppController
         'Task',
         'Taxonomy',
         'TaxiiServer',
-        'Template',
-        'Thread',
         'User',
         'UserLoginProfile',
         'UserSetting',
@@ -68,6 +65,12 @@ class AuditLogsController extends AppController
         'Warninglist',
         'Workflow',
         'WorkflowBlueprint',
+    ];
+
+    /** Columns an org admin may sort on: none of them holds a value */
+    const SORTABLE_FOR_ORG_ADMIN = [
+        'id', 'created', 'user_id', 'ip', 'org_id', 'action', 'model',
+        'model_id', 'event_id', 'request_type', 'authkey_id', 'request_id',
     ];
 
     public $paginate = [
@@ -102,6 +105,7 @@ class AuditLogsController extends AppController
             AuditLog::ACTION_REMOVE_GALAXY_LOCAL => __('Remove galaxy cluster'),
             AuditLog::ACTION_PUBLISH => __('Publish'),
             AuditLog::ACTION_PUBLISH_SIGHTINGS => __('Publish sightings'),
+            AuditLog::ACTION_INSTANTIATE => __('Instantiate'),
         ];
     }
 
@@ -117,6 +121,7 @@ class AuditLogsController extends AppController
         if (!Configure::read('MISP.log_new_audit')) {
             $this->Flash->warning(__("Audit log is not enabled. See 'MISP.log_new_audit' in the Server Settings. (Administration -> Server Settings -> MISP tab)"));
         }
+        $exception = null;
         $params = $this->IndexFilter->harvestParameters([
             'ip',
             'user',
@@ -130,10 +135,55 @@ class AuditLogsController extends AppController
             'org',
             'created',
             'request_type',
-        ]);
+        ], $exception, ['fromQuery' => true]);
 
-        $this->paginate['conditions'] = $this->__searchConditions($params);
         $user = $this->Auth->user();
+        $access = $this->__orgAdminAccess($user);
+        $quickFilter = $this->IndexFilter->quickFilterTerm();
+        $guard = [];
+        if ($access) {
+            $this->AuditLog->restrictValuesTo($access);
+            $this->__restrictSort(self::SORTABLE_FOR_ORG_ADMIN);
+            if (isset($params['model_title']) || $quickFilter !== '') {
+                $guard = $access->readableCondition('AuditLog');
+            }
+        }
+
+        $this->paginate['conditions'] = $this->__searchConditions(
+            $params,
+            $guard
+        );
+
+        // Free-text search box: one term, run against the whole index rather
+        // than against the rows of the current page. `change` is left out —
+        // it is brotli-compressed in the table, so LIKE cannot reach it.
+        $like = ['model', 'action', 'request_id'];
+        if (!$guard) {
+            $like[] = 'model_title';
+        }
+        $quickFilterConditions = $this->IndexFilter->quickFilterConditions($quickFilter, 'AuditLog', [
+            'like' => $like,
+            'numeric' => ['model_id', 'event_id'],
+            'ip' => 'ip',
+            'user' => 'user_id',
+            'org' => 'org_id',
+        ]);
+        if ($guard && !empty($quickFilterConditions)) {
+            $titleConditions = $this->IndexFilter->quickFilterConditions(
+                $quickFilter,
+                'AuditLog',
+                ['like' => ['model_title']]
+            );
+            $quickFilterConditions = ['OR' => [
+                $quickFilterConditions,
+                ['AND' => [$titleConditions, $guard]],
+            ]];
+        }
+        if (!empty($quickFilterConditions)) {
+            $this->paginate['conditions']['AND'][] = $quickFilterConditions;
+        }
+        $this->set('quickFilter', $quickFilter);
+
         $acl = $this->__applyAuditAcl($user);
         if ($acl) {
             $this->paginate['conditions']['AND'][] = $acl;
@@ -149,20 +199,33 @@ class AuditLogsController extends AppController
             $list[$k]['AuditLog']['action_human'] =  $this->actions[$item['AuditLog']['action']];
         }
 
+        // Free-text fields use partial matching (LIKE) for the search
+        if (!empty($params) || $quickFilter !== '') {
+            $this->set('headerCount', (int)$this->AuditLog->find('count', [
+                'conditions' => $this->paginate['conditions'],
+                'recursive' => -1,
+                'contain' => [],
+            ]));
+            $this->set('headerCountApprox', false);
+        } else {
+            $this->set('headerCount', (int)$this->AuditLog->tableRows());
+            $this->set('headerCountApprox', true);
+        }
+
+        // If no limit is set, we retrieve the total and set the headerCountApprox flag to true, so the header shows an estimated count
+        App::uses('CustomPaginationTool', 'Tools');
+        $curPage = (int)($this->request->params['named']['page'] ?? 1);
+        $pagingOptions = ['page' => $curPage, 'limit' => (int)($this->paginate['limit'] ?? 60)];
+        $paging = (new CustomPaginationTool())->createPaginationRules($list, $pagingOptions, 'AuditLog');
+        if (count($list) >= $pagingOptions['limit']) {
+            $paging['nextPage'] = true;
+            $paging['prevPage'] = $curPage > 1;
+            $paging['current'] = count($list);
+        }
+        $this->request->params['paging']['AuditLog'] = $paging;
+
         $this->set('list', $list);
-        $this->set('actions', [
-            AuditLog::ACTION_ADD => __('Add'),
-            AuditLog::ACTION_EDIT => __('Edit'),
-            AuditLog::ACTION_SOFT_DELETE => __('Soft delete'),
-            AuditLog::ACTION_DELETE => __('Delete'),
-            AuditLog::ACTION_UNDELETE => __('Undelete'),
-            AuditLog::ACTION_TAG . '||' . AuditLog::ACTION_TAG_LOCAL => __('Tag'),
-            AuditLog::ACTION_REMOVE_TAG . '||' . AuditLog::ACTION_REMOVE_TAG_LOCAL => __('Remove tag'),
-            AuditLog::ACTION_GALAXY . '||' . AuditLog::ACTION_GALAXY_LOCAL  => __('Galaxy cluster'),
-            AuditLog::ACTION_REMOVE_GALAXY . '||' . AuditLog::ACTION_REMOVE_GALAXY_LOCAL => __('Remove galaxy cluster'),
-            AuditLog::ACTION_PUBLISH => __('Publish'),
-            AuditLog::ACTION_PUBLISH_SIGHTINGS => $this->actions[AuditLog::ACTION_PUBLISH_SIGHTINGS],
-        ]);
+        $this->set('actions', $this->__actionOptions());
         $models = $this->models;
         sort($models);
         $this->set('models', $models);
@@ -189,24 +252,12 @@ class AuditLogsController extends AppController
         }
         $this->paginate['conditions'][] = $this->__searchConditions($params);
 
+        // eventIndex needs real pagination metadata for this bounded per-event result set.
+        // AuditLog uses LightPaginator globally to avoid expensive counts on large listings.
+        $this->AuditLog->Behaviors->unload('LightPaginator');
         $list = $this->paginate();
 
-        if (!$this->_isSiteAdmin()) {
-            // Remove all user info about users from different org
-            $orgUserIds = $this->User->find('column', [
-                'conditions' => ['User.org_id' => $this->Auth->user('org_id')],
-                'fields' => ['User.id'],
-            ]);
-            foreach ($list as $k => $item) {
-                if ($item['AuditLog']['user_id'] == 0) {
-                    continue;
-                }
-                if (!in_array($item['User']['id'], $orgUserIds)) {
-                    unset($list[$k]['User']);
-                    unset($list[$k]['AuditLog']['user_id']);
-                }
-            }
-        }
+        $list = $this->__hideForeignUsers($list);
 
         if ($this->_isRest()) {
             return $this->RestResponse->viewData($list, 'json');
@@ -218,38 +269,197 @@ class AuditLogsController extends AppController
 
         $this->set('data', $list);
         $this->set('event', $event);
+        $this->set('eventId', $eventId);
         $this->set('mayModify', $this->__canModifyEvent($event));
+        if ($this->request->is('ajax')) {
+            $this->layout = 'ajax';
+            $this->set('ajax', true);
+        }
         $this->set('menuData', [
             'menuList' => 'event',
             'menuItem' => 'eventLog'
         ]);
     }
 
-    public function fullChange($id)
+    /**
+     * The event view's History tab: the event's audit trail, filtered and
+     * drawn as the audit log index is (AuditLogs/event_history), within the
+     * part of the event the user may see.
+     *
+     * The user filters, and the user term of the search, are a site admin's:
+     * for anyone else they would tell who changed the event even where the
+     * entries hide it.
+     */
+    public function eventHistory($eventId = null)
     {
-        $acl = $this->__applyAuditAcl($this->Auth->user());
-        $log = $this->AuditLog->find('first', [
-            'conditions' => [
-                'AND' => [
-                    $acl,
-                    'id' => $id
-                ]
-            ],
-            'recursive' => -1,
-            'fields' => ['change', 'action'],
-        ]);
-        if (empty($log)) {
-            throw new NotFoundException('Log not found.');
+        $user = $this->Auth->user();
+        $event = $this->AuditLog->Event->fetchSimpleEvent($user, $eventId);
+        if (empty($event)) {
+            throw new NotFoundException(__('Invalid event.'));
         }
-        $this->set('log', $log);
+        $isSiteAdmin = $this->_isSiteAdmin();
+        $filters = ['model_title', 'action', 'model', 'model_id', 'org', 'request_type', 'created'];
+        if ($isSiteAdmin) {
+            $filters[] = 'user';
+        }
+        $exception = null;
+        $params = $this->IndexFilter->harvestParameters($filters, $exception, ['fromQuery' => true]);
+
+        $this->paginate['fields'][] = 'request_type';
+        $this->paginate['conditions'] = $this->__createEventIndexConditions($event);
+        $this->paginate['conditions'][] = $this->__searchConditions($params);
+        $quickFilter = $this->IndexFilter->quickFilterTerm();
+        $quickFilterConditions = $this->IndexFilter->quickFilterConditions($quickFilter, 'AuditLog', [
+            'like' => ['model_title', 'model', 'action'],
+            'numeric' => ['model_id'],
+            'org' => 'org_id',
+        ] + ($isSiteAdmin ? ['user' => 'user_id'] : []));
+        if (!empty($quickFilterConditions)) {
+            $this->paginate['conditions']['AND'][] = $quickFilterConditions;
+        }
+
+        // One event's trail is bounded, so it gets real paging, as eventIndex does.
+        $this->AuditLog->Behaviors->unload('LightPaginator');
+        $list = $this->__hideForeignUsers($this->paginate());
+        if ($this->_isRest()) {
+            return $this->RestResponse->viewData($list, 'json');
+        }
+        $list = $this->__appendModelLinks($user, $list);
+        foreach ($list as $k => $item) {
+            $list[$k]['AuditLog']['action_human'] = $this->actions[$item['AuditLog']['action']];
+        }
+
+        $models = $this->models;
+        sort($models);
+        $this->set('list', $list);
+        $this->set('event', $event);
+        $this->set('actions', $this->__actionOptions());
+        $this->set('models', $models);
+        $this->set('quickFilter', $quickFilter);
+        $this->layout = false;
+        $this->render('event_history');
+    }
+
+    /**
+     * The value page's History tab: the audit log's filter bar over the
+     * value's history (ValueIntelligence::forHistory), grouped by
+     * occurrence. The bar's filters narrow the entries the history reads.
+     *
+     * @param string|null $b64value The value page's address
+     * @return CakeResponse|void
+     * @throws NotFoundException
+     */
+    public function valueHistory($b64value = null)
+    {
+        App::uses('ValueUrlTool', 'Tools/ValueIntelligence');
+        $user = $this->Auth->user();
+        $address = ValueUrlTool::parse((string)$b64value);
+        $value = $address === null
+            ? null
+            : ClassRegistry::init('AttributeValue')->readableAddressed($user, $address);
+        if ($value === null) {
+            throw new NotFoundException(__('Invalid value.'));
+        }
+
+        $isSiteAdmin = $this->_isSiteAdmin();
+        $filters = ['model_title', 'action', 'model', 'model_id', 'org', 'request_type', 'created'];
+        if ($isSiteAdmin) {
+            $filters[] = 'user';
+        }
+        $exception = null;
+        $params = $this->IndexFilter->harvestParameters($filters, $exception, ['fromQuery' => true]);
+        $quickFilter = $this->IndexFilter->quickFilterTerm();
+        $quickFilterConditions = $this->IndexFilter->quickFilterConditions($quickFilter, 'AuditLog', [
+            'like' => ['model_title', 'model', 'action'],
+            'numeric' => ['model_id'],
+            'org' => 'org_id',
+        ] + ($isSiteAdmin ? ['user' => 'user_id'] : []));
+        $conditionsOf = function (array $params) use ($quickFilterConditions) {
+            $conditions = array_filter([$this->__searchConditions($params), $quickFilterConditions]);
+            return empty($conditions) ? null : ['AND' => array_values($conditions)];
+        };
+
+        $profile = ClassRegistry::init('ValueIntelligence')->forHistory($user, $value, [
+            'window' => 'all',
+            'conditions' => $conditionsOf($params),
+            // The bar's time strip draws the entries every other filter keeps.
+            'strip_conditions' => $conditionsOf(array_diff_key($params, ['created' => true])),
+        ]);
+        if ($this->_isRest()) {
+            return $this->RestResponse->viewData($profile['history'], 'json');
+        }
+
+        $this->set('valueIntelligence', $profile);
+        $this->set('valueB64', ValueUrlTool::address($value));
+        $this->set('actions', $this->__actionOptions());
+        // The models a value's history can hold.
+        $this->set('models', ['Attribute', 'Event', 'EventReport', 'Object', 'ShadowAttribute']);
+        $this->set('quickFilter', $quickFilter);
+        $this->layout = false;
+        $this->render('value_history');
+    }
+
+    /**
+     * The Action picker's options, a tag and its local twin as one.
+     *
+     * @return array
+     */
+    private function __actionOptions()
+    {
+        return [
+            AuditLog::ACTION_ADD => __('Add'),
+            AuditLog::ACTION_EDIT => __('Edit'),
+            AuditLog::ACTION_SOFT_DELETE => __('Soft delete'),
+            AuditLog::ACTION_DELETE => __('Delete'),
+            AuditLog::ACTION_UNDELETE => __('Undelete'),
+            AuditLog::ACTION_TAG . '||' . AuditLog::ACTION_TAG_LOCAL => __('Tag'),
+            AuditLog::ACTION_REMOVE_TAG . '||' . AuditLog::ACTION_REMOVE_TAG_LOCAL => __('Remove tag'),
+            AuditLog::ACTION_GALAXY . '||' . AuditLog::ACTION_GALAXY_LOCAL  => __('Galaxy cluster'),
+            AuditLog::ACTION_REMOVE_GALAXY . '||' . AuditLog::ACTION_REMOVE_GALAXY_LOCAL => __('Remove galaxy cluster'),
+            AuditLog::ACTION_PUBLISH => __('Publish'),
+            AuditLog::ACTION_PUBLISH_SIGHTINGS => $this->actions[AuditLog::ACTION_PUBLISH_SIGHTINGS],
+            AuditLog::ACTION_INSTANTIATE => $this->actions[AuditLog::ACTION_INSTANTIATE],
+        ];
+    }
+
+    /**
+     * Drops what an event's trail says of users outside the user's org; a
+     * site admin sees them all.
+     *
+     * @param array $list paginated AuditLog rows
+     * @return array
+     */
+    private function __hideForeignUsers(array $list)
+    {
+        if ($this->_isSiteAdmin()) {
+            return $list;
+        }
+        $orgUserIds = $this->User->find('column', [
+            'conditions' => ['User.org_id' => $this->Auth->user('org_id')],
+            'fields' => ['User.id'],
+        ]);
+        foreach ($list as $k => $item) {
+            if ($item['AuditLog']['user_id'] == 0) {
+                continue;
+            }
+            if (!in_array($item['User']['id'], $orgUserIds)) {
+                unset($list[$k]['User']);
+                unset($list[$k]['AuditLog']['user_id']);
+            }
+        }
+        return $list;
     }
 
     public function returnDates($org = 'all')
     {
         $user = $this->_closeSession();
         if (!$user['Role']['perm_sharing_group'] && !empty(Configure::read('Security.hide_organisation_index_from_users'))) {
-            if ($org !== 'all' && $org !== $user['Organisation']['name']) {
-                throw new MethodNotAllowedException('Invalid organisation.');
+            if ($org !== 'all') {
+                $this->loadModel('Organisation');
+                $requested = $this->Organisation->fetchOrg($org);
+                if (empty($requested) || (int)$requested['id'] !== (int)$user['org_id']) {
+                    throw new MethodNotAllowedException('Invalid organisation.');
+                }
             }
         }
 
@@ -273,9 +483,52 @@ class AuditLogsController extends AppController
     }
 
     /**
+     * Org admins read their organisation's rows, but the values of a row only
+     * where the record it is about is theirs.
+     *
+     * @param array $user
+     * @return LogTargetAccess|null Null for site admins and plain users
+     */
+    private function __orgAdminAccess(array $user)
+    {
+        if (
+            !empty($user['Role']['perm_site_admin']) ||
+            empty($user['Role']['perm_admin'])
+        ) {
+            return null;
+        }
+        App::uses('LogTargetAccess', 'Tools');
+        return new LogTargetAccess($user, true);
+    }
+
+    /**
+     * Drop a requested sort on any other column: the order of the rows
+     * would otherwise tell what a hidden value sorts next to.
+     *
+     * @param string[] $columns
+     * @return void
+     */
+    private function __restrictSort(array $columns)
+    {
+        $named = $this->request->params['named'] ?? [];
+        if (!isset($named['sort'])) {
+            return;
+        }
+        $sort = preg_replace('/^AuditLog\./', '', (string)$named['sort']);
+        if (!in_array($sort, $columns, true)) {
+            unset(
+                $this->request->params['named']['sort'],
+                $this->request->params['named']['direction']
+            );
+        }
+    }
+
+    /**
+     * @param array $params
+     * @param array $guard Condition a model title search must also meet
      * @return array
      */
-    private function __searchConditions(array $params)
+    private function __searchConditions(array $params, array $guard = [])
     {
         $conditions = [];
         $qbRules = [];
@@ -347,7 +600,14 @@ class AuditLogsController extends AppController
             $conditions['AuditLog.event_id'] = $params['event_id'];
         }
         if (isset($params['model_title'])) {
-            $conditions['AuditLog.model_title LIKE'] = '%' . $params['model_title'] . '%';
+            $titleCondition = [
+                'AuditLog.model_title LIKE' => '%' . $params['model_title'] . '%',
+            ];
+            if ($guard) {
+                $conditions['AND'][] = ['AND' => [$titleCondition, $guard]];
+            } else {
+                $conditions += $titleCondition;
+            }
         }
         if (isset($params['action'])) {
             $conditions['AuditLog.action'] = $params['action'];
@@ -366,12 +626,19 @@ class AuditLogsController extends AppController
         }
         if (isset($params['created'])) {
             $tempData = is_array($params['created']) ? $params['created'] : [$params['created']];
+            $bareDays = [];
             foreach ($tempData as $k => $v) {
+                $bareDays[$k] = is_string($v) && preg_match('/^\d{4}-\d{2}-\d{2}$/', trim($v));
                 $tempData[$k] = $this->AuditLog->resolveTimeDelta($v);
             }
             if (count($tempData) === 1) {
                 $conditions['AuditLog.created >='] = date("Y-m-d H:i:s", $tempData[0]);
             } else {
+                // A bare end date keeps its whole day, as the time picker's To means it.
+                $end = $tempData[0] < $tempData[1] ? 1 : 0;
+                if ($bareDays[$end]) {
+                    $tempData[$end] += 86399;
+                }
                 if ($tempData[0] < $tempData[1]) {
                     $temp = $tempData[1];
                     $tempData[1] = $tempData[0];
@@ -391,7 +658,7 @@ class AuditLogsController extends AppController
      */
     private function __createEventIndexConditions(array $event)
     {
-        if ($this->_isSiteAdmin() || $event['Event']['orgc_id'] == $this->Auth->user('org_id')) {
+        if ($this->_isSiteAdmin() || $event['Event']['org_id'] == $this->Auth->user('org_id')) {
             // Site admins and event owners can see all changes
             return ['event_id' => $event['Event']['id']];
         }
@@ -571,6 +838,7 @@ class AuditLogsController extends AppController
                 case 'Event':
                     if (isset($events[$modelId])) {
                         $url = '/events/view/' . $modelId;
+
                         $eventInfo = $events[$modelId];
                     }
                     break;

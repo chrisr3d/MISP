@@ -1,5 +1,6 @@
 <?php
 App::uses('AppModel', 'Model');
+App::uses('LegacyStixIngest', 'Tools');
 
 /**
  * @property Tag $Tag
@@ -100,6 +101,20 @@ class AttributeTag extends AppModel
     }
 
     /**
+     * A tag id taken from request data, as a positive integer, or false.
+     *
+     * @param mixed $value
+     * @return int|false
+     */
+    public function tagIdFromInput($value)
+    {
+        if (!is_int($value) && !is_string($value)) {
+            return false;
+        }
+        return filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+    }
+
+    /**
      * handleAttributeTags
      *
      * @param  array $attribute
@@ -111,6 +126,13 @@ class AttributeTag extends AppModel
     {
         if ($user['Role']['perm_tagger']) {
             if (isset($attribute['Tag'])) {
+                $requestedIds = [];
+                foreach ($attribute['Tag'] as $tag) {
+                    if (isset($tag['id']) && empty($tag['deleted'])) {
+                        $requestedIds[] = $this->tagIdFromInput($tag['id']);
+                    }
+                }
+                $attachable = $this->Tag->attachableTagIdsForUser($user, array_filter($requestedIds));
                 foreach ($attribute['Tag'] as $tag) {
                     if (!isset($tag['id'])) {
                         if ($capture) {
@@ -119,6 +141,12 @@ class AttributeTag extends AppModel
                             $tag_id = $this->Tag->lookupTagIdFromName($tag['name']);
                         }
                         $tag['id'] = $tag_id;
+                    } else if (empty($tag['deleted'])) {
+                        $tagId = $this->tagIdFromInput($tag['id']);
+                        if ($tagId === false || !isset($attachable[$tagId])) {
+                            continue;
+                        }
+                        $tag['id'] = $tagId;
                     }
                     if ($tag['id'] > 0) {
                         $this->handleAttributeTag($attribute['id'], $event_id, $tag);
@@ -230,14 +258,15 @@ class AttributeTag extends AppModel
     // This function help mirroring the tags at attribute level. It will delete tags that are not present on the remote attribute
     public function pruneOutdatedAttributeTagsFromSync($newerTags, $originalGlobalAttributeTags)
     {
-        $newerTagsName = array();
-        foreach ($newerTags as $tag) {
-            $newerTagsName[] = strtolower($tag['name']);
+        $links = [];
+        foreach ($originalGlobalAttributeTags as $attributeTag) {
+            $id = $attributeTag['AttributeTag']['id'];
+            $links[$id] = $attributeTag['Tag']['name'];
         }
-        foreach ($originalGlobalAttributeTags as $k => $attributeTag) {
-            if (!in_array(strtolower($attributeTag['Tag']['name']), $newerTagsName)) {
-                $this->softDelete($attributeTag['AttributeTag']['id']);
-            }
+        $outdated = LegacyStixIngest::current()
+            ->outdatedLinks($newerTags, $links);
+        foreach ($outdated as $id) {
+            $this->softDelete($id);
         }
     }
 
@@ -263,65 +292,52 @@ class AttributeTag extends AppModel
     }
 
 
-     /**
+    /**
+     * Attributes the user can see that carry the tag, directly or through
+     * their event.
+     *
      * @param int $tagId
      * @param array $user
      * @return int
      */
     public function countForTag($tagId, array $user)
     {
-        $count = $this->countForAllTags([$tagId], $user);
-        return isset($count[$tagId]) ? (int)$count[$tagId] : 0;
-    }
-
-
-
-    /**
-     * @param array $tagIds
-     * @param array $user - Currently ignored for performance reasons
-     * @return array
-     */
-    public function countForAllTags(array $tagIds, array $user)
-    {
-        if (empty($tagIds)) {
-            return [];
+        $conditions = ['Attribute.deleted' => 0];
+        $contain = [];
+        $aclConditions = $this->Attribute->buildConditions($user);
+        if (!empty($aclConditions)) {
+            $conditions['AND'][] = $aclConditions;
+            $contain = ['Event', 'Object'];
         }
-
-        $countAllTags = [];
-        foreach ($tagIds as $tagId) {
-            // First get attribute IDs directly tagged
-            $directAttributeIds = $this->Attribute->AttributeTag->find('list', [
-                'fields' => ['AttributeTag.attribute_id'],
-                'conditions' => ['AttributeTag.tag_id' => $tagIds],
-                'recursive' => -1
+        $direct = [
+            'table' => 'attribute_tags',
+            'alias' => 'DirectTag',
+            'type' => 'INNER',
+            'conditions' => [
+                'DirectTag.attribute_id = Attribute.id',
+                'DirectTag.tag_id' => $tagId,
+            ],
+        ];
+        $viaEvent = [
+            'table' => 'event_tags',
+            'alias' => 'ViaEventTag',
+            'type' => 'INNER',
+            'conditions' => [
+                'ViaEventTag.event_id = Attribute.event_id',
+                'ViaEventTag.tag_id' => $tagId,
+            ],
+        ];
+        $count = function (array $joins) use ($conditions, $contain) {
+            return (int)$this->Attribute->find('count', [
+                'recursive' => -1,
+                'fields' => ['DISTINCT Attribute.id'],
+                'conditions' => $conditions,
+                'contain' => $contain,
+                'joins' => $joins,
             ]);
-
-            // Then get attribute IDs from tagged events in one query with join
-            $eventAttributeIds = $this->Attribute->find('list', [
-                'fields' => ['Attribute.id'],
-                'joins' => [
-                    [
-                        'table' => 'event_tags',
-                        'alias' => 'EventTag',
-                        'type' => 'INNER',
-                        'conditions' => [
-                            'EventTag.event_id = Attribute.event_id',
-                            'EventTag.tag_id' => $tagIds
-                        ]
-                    ]
-                ],
-                'recursive' => -1
-            ]);
-
-            // Merge and count unique attributes
-            $allAttributeIds = array_unique(array_merge(
-                array_values($directAttributeIds),
-                array_values($eventAttributeIds)
-            ));
-
-            $countAllTags[$tagId] = count($allAttributeIds);
-        }
-        return $countAllTags;
+        };
+        return $count([$direct]) + $count([$viaEvent])
+            - $count([$direct, $viaEvent]);
     }
 
 

@@ -104,9 +104,9 @@ class Role extends AppModel
                 break;
         }
         if (empty($this->data['Role']['id'])) {
-            foreach (array_keys($this->permFlags) as $permFlag) {
+            foreach ($this->permFlags as $permFlag => $flag) {
                 if (!isset($this->data['Role'][$permFlag])) {
-                    $this->data['Role'][$permFlag] = 0;
+                    $this->data['Role'][$permFlag] = empty($flag['default']) ? 0 : 1;
                 }
             }
             if (!isset($this->data['Role']['max_execution_time'])) {
@@ -368,6 +368,19 @@ class Role extends AppModel
                 'text' => 'Server Signing',
                 'readonlyenabled' => false,
                 'title' => __('Users using a role with this permission will have access to the CryptographicKeys/serverSign endpoint. This can be useful for internal services that need to sign data, though use it with care.'),
+            ],
+            'perm_ai_tools' => [
+                'id' => 'RolePermAiTools',
+                'text' => 'AI tools',
+                'readonlyenabled' => false,
+                'title' => __('Users with this permission can run the AI actions (summarise an event or a report, recommend tags) on the events they can edit, provided the AI services are enabled on this instance.'),
+            ],
+            'perm_complex_query' => [
+                'id' => 'RolePermComplexQuery',
+                'text' => 'Complex queries',
+                'readonlyenabled' => true,
+                'default' => true,
+                'title' => __('Allows boolean query trees and MispQL statements. On for every role; untick it for accounts, such as a misbehaving integration, that should not send complex queries.'),
             ]
         );
     }

@@ -2,6 +2,9 @@
 App::uses('AppModel', 'Model');
 App::uses('ConnectionManager', 'Model');
 App::uses('FileAccessTool', 'Tools');
+App::uses('ComplexQueryTool', 'Tools');
+App::uses('TmpFileTool', 'Tools');
+App::uses('JsonTool', 'Tools');
 
 /**
  * @property Event $Event
@@ -78,7 +81,6 @@ class Organisation extends AppModel
     const ORGANISATION_ASSOCIATIONS = array(
         'AccessLog' => array('table' => 'access_logs', 'fields' => array('org_id')),
         'AuditLog' => array('table' => 'audit_logs', 'fields' => array('org_id')),
-        'Correlation' => array('table' => 'correlations', 'fields' => array('org_id')),
         'Cerebrate' => array('table' => 'cerebrates', 'fields' => array('org_id')),
         'Dashboard' => array('table' => 'dashboards', 'fields' => array('restrict_to_org_id')),
         'Event' => array('table' => 'events', 'fields' => array('org_id', 'orgc_id')),
@@ -95,7 +97,6 @@ class Organisation extends AppModel
         'SharingGroupBlueprint' => array('table' => 'sharing_group_blueprints', 'fields' => array('org_id')),
         'Sighting' => array('table' => 'sightings', 'fields' => array('org_id')),
         'SightingdbOrg' => array('table' => 'sightingdb_orgs', 'fields' => array('org_id')),
-        'Thread' => array('table' => 'threads', 'fields' => array('org_id')),
         'Tag' => array('table' => 'tags', 'fields' => array('org_id')),
         'TagCollection' => array('table' => 'tag_collections', 'fields' => array('org_id')),
         'User' => array('table' => 'users', 'fields' => array('org_id'))
@@ -116,6 +117,39 @@ class Organisation extends AppModel
         'local' => true,
         'restricted_to_domain' => [],
         'landingpage' => null
+    ];
+
+    /**
+     * The fields of the restSearch `query` tree (ComplexQueryTool); every organisation is
+     * visible, as on the index, which the ACL gates as a whole.
+     */
+    const QUERY_FIELDS = [
+        'id' => ['kind' => 'int', 'column' => 'Organisation.id', 'level' => ['organisation']],
+        'uuid' => [
+            'kind' => 'string', 'column' => 'Organisation.uuid', 'lower' => 'value',
+            'ops' => ComplexQueryTool::EXACT_STRING_OPS, 'level' => ['organisation'],
+        ],
+        'name' => ['kind' => 'string', 'column' => 'Organisation.name', 'lower' => true, 'level' => ['organisation']],
+        'type' => ['kind' => 'string', 'column' => 'Organisation.type', 'level' => ['organisation']],
+        'nationality' => ['kind' => 'string', 'column' => 'Organisation.nationality', 'level' => ['organisation']],
+        'sector' => ['kind' => 'string', 'column' => 'Organisation.sector', 'level' => ['organisation']],
+        'description' => ['kind' => 'string', 'column' => 'Organisation.description', 'nullable' => 'Organisation.description', 'level' => ['organisation']],
+        'contacts' => ['kind' => 'string', 'column' => 'Organisation.contacts', 'nullable' => 'Organisation.contacts', 'level' => ['organisation']],
+        'landingpage' => ['kind' => 'string', 'column' => 'Organisation.landingpage', 'nullable' => 'Organisation.landingpage', 'level' => ['organisation']],
+        'local' => ['kind' => 'bool', 'column' => 'Organisation.local', 'level' => ['organisation']],
+        'date_created' => ['kind' => 'datetime', 'column' => 'Organisation.date_created', 'local' => true, 'level' => ['organisation']],
+        'date_modified' => ['kind' => 'datetime', 'column' => 'Organisation.date_modified', 'local' => true, 'level' => ['organisation']],
+    ];
+
+    const REST_SEARCH_ORDER_FIELDS = [
+        'Organisation' => ['id', 'name', 'date_created', 'date_modified'],
+    ];
+
+    const REST_SEARCH_CHUNK = 1000;
+
+    public $validFormats = [
+        'json' => ['json', 'JsonExport', 'json'],
+        'count' => ['txt', 'CountExport', 'txt'],
     ];
 
     public function beforeValidate($options = array())
@@ -245,7 +279,7 @@ class Organisation extends AppModel
                 $existingOrg[$this->alias]['uuid'] = $org['uuid'];
                 $changed = true;
             }
-            if ($force) {
+            if ($force && (!empty($user['Role']['perm_site_admin']) || !empty($user['Role']['perm_sync']))) {
                 $fields = array('type', 'date_created', 'date_modified', 'nationality', 'sector', 'contacts');
                 foreach ($fields as $field) {
                     if (isset($org[$field])) {
@@ -332,11 +366,20 @@ class Organisation extends AppModel
         if (!$backupFile->create()) {
             throw new MethodNotAllowedException('Merge halted because the backup script file (default location: /var/www/MISP/app/tmp/logs/merges/[old_org_id]_[new_org_id]_timestamp.sql) could not be created. This is most likely a permission issue, make sure that MISP can write to the logs directory and try again.');
         }
-        if ($this->isMysql()) {
-            $sql = 'INSERT INTO organisations (`' . implode('`, `', array_keys($currentOrg['Organisation'])) . '`) VALUES (\'' . implode('\', \'', array_values($currentOrg['Organisation'])) . '\');';
-        } else {
-            $sql = 'INSERT INTO organisations ("' . implode('", "', array_keys($currentOrg['Organisation'])) . '") VALUES (\'' . implode('\', \'', array_values($currentOrg['Organisation'])) . '\');';
-        }
+        // The four statements below used to be written twice each, differing
+        // only in backticks versus double quotes. name() and value() spell both
+        // engines, and value() also escapes - which the hand-rolled quoting did
+        // not, so an organisation whose name carried an apostrophe produced a
+        // rollback script that would not parse.
+        $db = $this->getDataSource();
+        $sql = sprintf(
+            'INSERT INTO %s (%s) VALUES (%s);',
+            $db->name('organisations'),
+            implode(', ', array_map([$db, 'name'], array_keys($currentOrg['Organisation']))),
+            implode(', ', array_map(function ($value) use ($db) {
+                return $db->value($value, 'string');
+            }, array_values($currentOrg['Organisation'])))
+        );
         $backupFile->append($sql . PHP_EOL);
         $this->Log->create();
         $this->Log->saveOrFailSilently(array(
@@ -353,28 +396,36 @@ class Organisation extends AppModel
         $success = true;
         foreach (self::ORGANISATION_ASSOCIATIONS as $model => $data) {
             foreach ($data['fields'] as $field) {
-                if ($this->isMysql()) {
-                    $sql = 'SELECT `id` FROM `' . $data['table'] . '` WHERE `' . $field . '` = "' . $currentOrg['Organisation']['id'] . '"';
-                } else {
-                    $sql = 'SELECT "id" FROM "' . $data['table'] . '" WHERE "' . $field . '" = "' . $currentOrg['Organisation']['id'] . '"';
-                }
+                $sql = sprintf(
+                    'SELECT %s FROM %s WHERE %s = %s',
+                    $db->name('id'),
+                    $db->name($data['table']),
+                    $db->name($field),
+                    $db->value($currentOrg['Organisation']['id'], 'integer')
+                );
                 $temp = $this->query($sql);
                 if (!empty($temp)) {
                     $dataMoved['values_changed'][$model][$field] = Set::extract('/' . $data['table'] . '/id', $temp);
                     if (!empty($dataMoved['values_changed'][$model][$field])) {
                         $this->Log->create();
                         try {
-                            if ($this->isMysql()) {
-                                $sql = 'UPDATE `' . $data['table'] . '` SET `' . $field . '` = ' . $targetOrg['Organisation']['id'] . ' WHERE `' . $field . '` = ' . $currentOrg['Organisation']['id'] . ';';
-                            } else {
-                                $sql = 'UPDATE "' . $data['table'] . '" SET "' . $field . '" = ' . $targetOrg['Organisation']['id'] . ' WHERE "' . $field . '" = ' . $currentOrg['Organisation']['id'] . ';';
-                            }
+                            $sql = sprintf(
+                                'UPDATE %s SET %s = %s WHERE %s = %s;',
+                                $db->name($data['table']),
+                                $db->name($field),
+                                $db->value($targetOrg['Organisation']['id'], 'integer'),
+                                $db->name($field),
+                                $db->value($currentOrg['Organisation']['id'], 'integer')
+                            );
                             $result = $this->query($sql);
-                            if ($this->isMysql()) {
-                                $sql = 'UPDATE `' . $data['table'] . '` SET `' . $field . '` = ' . $currentOrg['Organisation']['id'] . ' WHERE `id` IN (' . implode(',', $dataMoved['values_changed'][$model][$field]) . ');';
-                            } else {
-                                $sql = 'UPDATE "' . $data['table'] . '" SET "' . $field . '" = ' . $currentOrg['Organisation']['id'] . ' WHERE "id" IN (' . implode(',', $dataMoved['values_changed'][$model][$field]) . ');';
-                            }
+                            $sql = sprintf(
+                                'UPDATE %s SET %s = %s WHERE %s IN (%s);',
+                                $db->name($data['table']),
+                                $db->name($field),
+                                $db->value($currentOrg['Organisation']['id'], 'integer'),
+                                $db->name('id'),
+                                implode(',', array_map('intval', $dataMoved['values_changed'][$model][$field]))
+                            );
                             $backupFile->append($sql . PHP_EOL);
                             $this->Log->saveOrFailSilently(array(
                                     'org' => $user['Organisation']['name'],
@@ -609,6 +660,37 @@ class Organisation extends AppModel
     }
 
     /**
+     * The organisations of this instance a free-text owner field names
+     * (TAXII servers, SightingDBs), matched by name, case aside.
+     *
+     * @param string[] $names
+     * @return array lowercase name => Organisation id, uuid, name
+     */
+    public function namedOrgs(array $names)
+    {
+        $wanted = [];
+        foreach ($names as $name) {
+            $name = trim((string)$name);
+            if ($name !== '') {
+                $wanted[mb_strtolower($name)] = $name;
+            }
+        }
+        if (empty($wanted)) {
+            return [];
+        }
+        $orgs = $this->find('all', [
+            'recursive' => -1,
+            'fields' => ['Organisation.id', 'Organisation.uuid', 'Organisation.name'],
+            'conditions' => ['Organisation.name' => array_values($wanted)],
+        ]);
+        $found = [];
+        foreach ($orgs as $org) {
+            $found[mb_strtolower($org['Organisation']['name'])] = $org['Organisation'];
+        }
+        return $found;
+    }
+
+    /**
      * @param string $countryName
      * @return string|null
      */
@@ -632,5 +714,94 @@ class Organisation extends AppModel
         array_unshift($countries, 'International');
         array_unshift($countries, 'Europe');
         return $countries;
+    }
+
+    /**
+     * Takes only `query`, paging, `order` and `returnFormat` (json or count).
+     *
+     * @param array|null $complexQuery the `query` tree, checked and passed only by AppController::restSearch()
+     */
+    public function restSearch(array $user, $returnFormat, $filters, $paramsOnly = false, $jobId = false, &$elementCounter = 0, &$renderView = false, &$skippedElementsCounter = 0, $complexQuery = null)
+    {
+        if (!isset($this->validFormats[$returnFormat])) {
+            throw new NotFoundException('Invalid output format.');
+        }
+        $tool = new ComplexQueryTool($this, ComplexQueryTool::limitsFromConfig(), self::QUERY_FIELDS);
+        $order = [];
+        if (!empty($filters['order'])) {
+            $tool->validateOrder($filters['order'], self::REST_SEARCH_ORDER_FIELDS, 'Organisation');
+            $order = $this->findOrder($filters['order'], 'Organisation', self::REST_SEARCH_ORDER_FIELDS['Organisation']) ?? [];
+            // a binary column: sorted in any case, as the index does
+            $order = preg_replace('/^Organisation\.name /', 'LOWER(Organisation.name) ', $order);
+        }
+        // a unique last key, or OFFSET paging can repeat or skip rows
+        if (!preg_grep('/^Organisation\.id /', $order)) {
+            $order[] = 'Organisation.id asc';
+        }
+        $limit = (int)($filters['limit'] ?? 0);
+        if ($limit < 0) {
+            throw new BadRequestException(__('The limit must be a positive integer.'));
+        }
+        $conditions = [];
+        if ($complexQuery !== null) {
+            $conditions['AND'][] = $tool->compile($tool->validate($complexQuery));
+        }
+        $tmpfile = new TmpFileTool();
+        if ($returnFormat === 'count') {
+            $elementCounter = $this->find('count', ['conditions' => $conditions, 'recursive' => -1]);
+            $tmpfile->write((string)$elementCounter);
+            return $tmpfile;
+        }
+        $this->addCountField('user_count', $this->User, ['User.org_id = Organisation.id']);
+        $offset = $this->restSearchOffset($filters, $limit);
+        $elementCounter = 0;
+        $separator = '';
+        $tmpfile->write('{"response": [');
+        do {
+            $size = $limit ? min(self::REST_SEARCH_CHUNK, $limit - $elementCounter) : self::REST_SEARCH_CHUNK;
+            $orgs = $this->find('all', [
+                'conditions' => $conditions,
+                'recursive' => -1,
+                'order' => $order,
+                'limit' => $size,
+                'offset' => $offset + $elementCounter,
+            ]);
+            foreach ($this->restSearchRows($orgs, $user) as $row) {
+                $tmpfile->write($separator . JsonTool::encode($row));
+                $separator = ',';
+            }
+            $elementCounter += count($orgs);
+        } while (count($orgs) === $size && (!$limit || $elementCounter < $limit));
+        unset($this->virtualFields['user_count']);
+        $tmpfile->write(']}' . PHP_EOL);
+        return $tmpfile;
+    }
+
+    /**
+     * Rows as the REST index returns them: the creator only for site admins.
+     */
+    private function restSearchRows(array $orgs, array $user)
+    {
+        if (empty($orgs)) {
+            return [];
+        }
+        $emails = [];
+        if ($user['Role']['perm_site_admin']) {
+            $emails = $this->User->find('list', [
+                'conditions' => ['User.id' => array_unique(array_column(array_column($orgs, 'Organisation'), 'created_by'))],
+                'fields' => ['User.id', 'User.email'],
+            ]);
+        }
+        $rows = [];
+        foreach ($orgs as $org) {
+            $record = $org['Organisation'];
+            if ($user['Role']['perm_site_admin']) {
+                $record['created_by_email'] = $emails[$record['created_by']] ?? __('Unknown');
+            } else {
+                unset($record['created_by']);
+            }
+            $rows[] = ['Organisation' => $record];
+        }
+        return $rows;
     }
 }

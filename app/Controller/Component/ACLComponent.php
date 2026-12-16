@@ -1,5 +1,6 @@
 <?php
 App::uses('Component', 'Controller');
+App::uses('User', 'Model');
 
 class ACLComponent extends Component
 {
@@ -15,13 +16,13 @@ class ACLComponent extends Component
     const ACL_LIST = array(
         '*' => array(
             'blackhole' => array(),
-            'debugACL' => array(),
             'queryACL' => array(),
             'restSearch' => array('*'),
         ),
         'analystData' => [
             'add' => ['AND' => ['perm_add', 'perm_analyst_data']],
             'delete' => ['AND' => ['perm_add', 'perm_analyst_data']],
+            'deleteSelection' => ['AND' => ['perm_add', 'perm_analyst_data']],
             'edit' => ['AND' => ['perm_add', 'perm_analyst_data']],
             'filterAnalystDataForPush' => ['perm_sync'],
             'getChildren' => ['*'],
@@ -29,15 +30,35 @@ class ACLComponent extends Component
             'index' => ['*'],
             'indexMinimal' => ['*'],
             'pushAnalystData' => ['perm_sync'],
+            'pushAnalystDataBatch' => ['perm_sync'],
+            'queryDescribe' => ['perm_complex_query'],
+            'restSearch' => ['perm_complex_query'],
             'view' => ['*'],
+            'viewForObject' => ['*'],
         ],
         'analystDataBlocklists' => array(
             'add' => array(),
             'delete' => array(),
+            'deleteSelection' => array(),
             'edit' => array(),
             'index' => array(),
-            'massDelete' => array(),
         ),
+        'analystGraphs' => [
+            'addNodes' => ['AND' => ['perm_add', 'perm_analyst_data']],
+            'data' => ['*'],
+            'edges' => ['*'],
+            'editable' => ['AND' => ['perm_add', 'perm_analyst_data']],
+            'export' => ['*'],
+            'fork' => ['AND' => ['perm_add', 'perm_analyst_data']],
+            'forTarget' => ['*'],
+            'hideNodes' => ['AND' => ['perm_add', 'perm_analyst_data']],
+            'import' => ['AND' => ['perm_add', 'perm_analyst_data']],
+            'removeNodes' => ['AND' => ['perm_add', 'perm_analyst_data']],
+            'save' => ['AND' => ['perm_add', 'perm_analyst_data']],
+            'thumbnail' => ['*'],
+            'view' => ['*'],
+            'working' => ['*'],
+        ],
         'api' => [
             'rest' => ['perm_auth'],
             'viewDeprecatedFunctionUse' => [],
@@ -48,46 +69,49 @@ class ACLComponent extends Component
         'attributes' => array(
             'add' => array('perm_add'),
             'add_attachment' => array('perm_add'),
-            'add_threatconnect' => array('perm_add'),
             'addTag' => array('perm_tagger'),
+            'advancedExtractionStatus' => array('perm_add'),
             'attributeReplace' => array('perm_add'),
             'attributeStatistics' => array('*'),
             'bro' => array('*'),
             'checkAttachments' => array(),
-            'checkComposites' => array('perm_site_admin'),
-            'checkOrphanedAttributes' => array(),
-            'cleanDefaultFormValues' => ['*'],
             'delete' => array('perm_add'),
+            'deleteSelection' => array('perm_add'),
             'deleteSelected' => array('perm_add'),
             'describeTypes' => array('*'),
+            'queryDescribe' => array('perm_complex_query'),
             'download' => array('*'),
             'downloadAttachment' => array('*'),
             'downloadSample' => array('*'),
             'edit' => array('perm_add'),
+            'editAttributeGalaxies' => array('perm_tagger'),
+            'editAttributeGalaxyRelationships' => array('perm_tagger'),
+            'editAttributeTags' => array('perm_tagger'),
+            'editAttributeTagRelationships' => array('perm_tagger'),
             'editField' => array('perm_add'),
             'editSelected' => array('perm_add'),
             'enrich' => ['perm_add'],
-            'exportSearch' => array('*'),
             'fetchEditForm' => array('perm_add'),
             'fetchViewValue' => array('*'),
+            'fieldOptions' => array('perm_add'),
+            'galaxySelection' => array('perm_tagger'),
             'generateCorrelation' => array(),
             'getAttributeByB64Value' => ['*'],
             'getMassEditForm' => array('perm_add'),
             'getInstanceCache' => ['*'],
             'hoverEnrichment' => array('perm_add'),
             'index' => array('*'),
-            'pruneOrphanedAttributes' => array(),
             'removeTag' => array('perm_tagger'),
-            'reportValidationIssuesAttributes' => array(),
             'restore' => array('perm_add'),
             'restSearch' => array('*'),
             'returnAttributes' => array('*'),
             'rpz' => array('*'),
             'search' => array('*'),
+            'tagSelection' => array('perm_tagger'),
             'toggleCorrelation' => array('perm_add'),
             'text' => array('*'),
             'toggleToIDS' => array('perm_add'),
-            'updateAttributeValues' => array('perm_add'),
+            'validateValue' => array('perm_add'),
             'view' => array('*'),
             'viewAnalystData' => ['*'],
             'viewPicture' => array('*'),
@@ -95,8 +119,10 @@ class ACLComponent extends Component
         'authKeys' => [
             'add' => ['AND' => ['perm_auth', 'not_read_only_authkey']],
             'delete' => ['AND' => ['perm_auth', 'not_read_only_authkey']],
+            'deleteSelection' => ['AND' => ['perm_auth', 'not_read_only_authkey']],
             'edit' => ['AND' => ['perm_auth', 'not_read_only_authkey']],
             'pin' => ['AND' => ['perm_auth', 'not_read_only_authkey']],
+            'revoke' => ['AND' => ['perm_auth', 'not_read_only_authkey']],
             'index' => ['perm_auth'],
             'view' => ['perm_auth'],
         ],
@@ -108,13 +134,16 @@ class ACLComponent extends Component
         'bookmarks' => [
             'add' => ['*'],
             'delete' => ['*'],
+            'deleteSelection' => ['*'],
             'edit' => ['*'],
             'index' => ['*'],
+            'panel' => ['*'],
             'view' => ['*'],
         ],
         'cerebrates' => [
             'add' => [],
             'delete' => [],
+            'deleteSelection' => ['perm_site_admin'],
             'download_org' => [],
             'download_sg' => [],
             'edit' => [],
@@ -126,23 +155,52 @@ class ACLComponent extends Component
             'view' => []
         ],
         'collections' => [
+            'active' => ['perm_modify'],
             'add' => ['perm_modify'],
+            'analysis' => ['perm_modify'],
+            // Sync push-receive upload endpoint → Collection::captureCollection sink.
+            'captureCollection' => ['perm_sync'],
             'delete' => ['perm_modify'],
+            'deleteSelection' => ['perm_modify'],
             'edit' => ['perm_modify'],
+            'editable' => ['perm_modify'],
+            // Sync push-receive dedup handshake (returns the UUIDs the local side wants).
+            'filterCollectionsForPush' => ['perm_sync'],
+            // Read-only JSON endpoint used by beta Event view to list collection memberships.
+            'getCollectionsForElement' => ['*'],
+            'getCollectionsForElements' => ['*'],
+            'holding' => ['*'],
             'index' => ['*'],
+            'indexMinimal' => ['*'],
+            'peek' => ['*'],
+            'publish' => ['AND' => ['perm_modify', 'perm_publish']],
+            'queryDescribe' => ['perm_complex_query'],
+            'quickAdd' => ['perm_modify'],
+            'restSearch' => ['perm_complex_query'],
+            'shareAlong' => ['perm_modify'],
+            'unpublish' => ['AND' => ['perm_modify', 'perm_publish']],
             'view' => ['*']
         ],
         'collectionElements' => [
             'add' => ['perm_modify'],
             'addElementToCollection' => ['perm_modify'],
+            'addItems' => ['perm_modify'],
+            'contains' => ['perm_modify'],
             'delete' => ['perm_modify'],
-            'index' => ['*']
+            'deleteSelection' => ['perm_modify'],
+            'describe' => ['perm_modify'],
+            'eventChoices' => ['AND' => ['perm_add', 'perm_modify']],
+            'eventPlan' => ['AND' => ['perm_add', 'perm_modify']],
+            'index' => ['*'],
+            'removeItems' => ['perm_modify'],
+            'toEvent' => ['AND' => ['perm_add', 'perm_modify']],
         ],
         'correlationExclusions' => [
             'add' => [],
             'edit' => [],
             'clean' => [],
             'delete' => [],
+            'deleteSelection' => ['perm_site_admin'],
             'index' => [],
             'view' => []
         ],
@@ -152,9 +210,12 @@ class ACLComponent extends Component
             'edit' => [],
             'executeRule' => [],
             'delete' => [],
-            'view' => []
+            'deleteSelection' => [],
         ],
         'correlations' => [
+            'eventCorrelations' => ['*'],
+            'excludeOverCorrelations' => [],
+            'excludeTopCorrelations' => [],
             'generateOccurrences' => [],
             'generateTopCorrelations' => [],
             'overCorrelations' => [],
@@ -165,21 +226,68 @@ class ACLComponent extends Component
         'cryptographicKeys' => [
             'add' => ['perm_add'],
             'delete' => ['perm_add'],
-            'index' => ['*'],
             'serverSign' => ['perm_server_sign'],
             'view' => ['*']
         ],
         'dashboards' => array(
-            'getForm' => array('*'),
             'index' => array('*'),
+            'widgets' => array('*'),
             'updateSettings' => array('*'),
-            'getEmptyWidget' => array('*'),
+            'updateWidgetSettings' => array('*'),
             'renderWidget' => array('*'),
-            'listTemplates' => array('*'),
+            'renderWrapper' => array('*'),
+            'import' => array('*'),
+            'export' => array('*'),
             'saveTemplate' => array('*'),
+            'listTemplates' => array('*'),
+            'deleteTemplate' => array('*'),
+            'importDefaultTemplates' => array(),
+            'invalidateUserSessions' => array(),
+            'listSharingGroups' => array('*'),
+            'listGalaxyTypes' => array('*'),
+            'searchGalaxyClusters' => array('*'),
+            'searchOrganisations' => array('*'),
+            'updateTheme' => ['*'],
+            'resetFromTemplate' => ['*']
+        ),
+        /*
+         * The Analyst Profile editor (prd/analyst-profile/09-editor.md,
+         * phase 8a). D13: **no new permission flag.** A profile a user
+         * owns changes only their own pages, so it needs no grant —
+         * the same reasoning that leaves `user_settings` ungated. An
+         * organisation profile changes what colleagues read and the
+         * shipped default changes what everybody reads, so both are
+         * narrower than the ACL can express: the model's
+         * `isEditableByCurrentUser()` decides, on every write.
+         *
+         * Which is why `edit`, `fork`, `delete`, `enable` and `disable`
+         * are `*` rather than `perm_admin`. An ACL entry naming a
+         * permission here would be a second opinion about the same
+         * question, and two of those is how the looser one becomes the
+         * answer. `update` is the exception, because loading the
+         * shipped defaults is not about any one profile's owner.
+         */
+        'analystProfiles' => array(
+            'index' => array('*'),
+            'view' => array('*'),
+            'edit' => array('*'),
+            'fork' => array('*'),
+            'delete' => array('*'),
+            'enable' => array('*'),
+            'disable' => array('*'),
+            'select' => array('*'),
+            'deselect' => array('*'),
+            'share' => array(),
+            'unshare' => array(),
             'export' => array('*'),
             'import' => array('*'),
-            'deleteTemplate' => array('*')
+            'simulate' => array('*'),
+            'pin' => array('*'),
+            'unpin' => array('*'),
+            'grade' => array('*'),
+            'update' => array(),
+            'enrichment' => array('*'),
+            'fix' => array(),
         ),
         'decayingModel' => array(
             "update" => array(),
@@ -190,8 +298,11 @@ class ACLComponent extends Component
             "add" => array('OR' => array('perm_admin', 'perm_decaying')),
             "edit" => array('OR' => array('perm_admin', 'perm_decaying')),
             "delete" => array('OR' => array('perm_admin', 'perm_decaying')),
+            "deleteSelection" => array('perm_decaying_or_admin'),
             "enable" => array('OR' => array('perm_admin', 'perm_decaying')),
             "disable" => array('OR' => array('perm_admin', 'perm_decaying')),
+            "massEnable" => array('perm_decaying_or_admin'),
+            "massDisable" => array('perm_decaying_or_admin'),
             "decayingTool" => array('OR' => array('perm_admin', 'perm_decaying')),
             "getAllDecayingModels" => array('*'),
             "decayingToolBasescore" => array('*'),
@@ -238,6 +349,12 @@ class ACLComponent extends Component
                     'host_org_user',
                     'perm_add'
                 ]
+            ],
+            'deleteSelection' => [
+                'AND' => [
+                    'host_org_user',
+                    'perm_add'
+                ]
             ]
         ),
         'eventDelegations' => array(
@@ -250,19 +367,22 @@ class ACLComponent extends Component
         'eventReports' => array(
             'add' => array('perm_add'),
             'view' => array('*'),
-            'viewSummary' => array('*'),
+            'viewRendered' => array('*'),
             'edit' => array('perm_add'),
             'delete' => array('perm_add'),
+            'deleteSelection' => array('perm_add'),
             'reportFromEvent' => array('perm_add'),
             'restore' => array('perm_add'),
+            'aiExtractIndicators' => array('perm_ai_tools'),
+            'aiSummarize' => array('perm_ai_tools'),
             'index' => array('*'),
+            'queryDescribe' => array('perm_complex_query'),
+            'restSearch' => array('perm_complex_query'),
             'getProxyMISPElements' => array('*'),
             'extractAllFromReport' => array('perm_add'),
             'extractFromReport' => array('perm_add'),
-            'replaceSuggestionInReport' => array('*'),
+            'replaceSuggestionInReport' => array('perm_add'),
             'importReportFromUrl' => array('perm_add'),
-            'sendToLLM' => ['perm_add'],
-            'configureTemplateVariable' => ['perm_add'],
             'downloadAsPDF' => ['*'],
             'addTag' => ['perm_tagger'],
             'removeTag' => ['perm_tagger'],
@@ -278,30 +398,56 @@ class ACLComponent extends Component
             'view' => ['*'],
             'edit' => [],
             'delete' => [],
+            'deleteSelection' => ['perm_site_admin'],
             'index' => ['*'],
+        ),
+        'eventTemplates' => array(
+            'index' => array('*'),
+            'view' => array('*'),
+            // Exposed-only listing — the Draugnet pull contract. Read action,
+            // gated by the same visibility conditions as index/view.
+            'exposed' => array('*'),
+            'add' => array('perm_template'),
+            'edit' => array('perm_template'),
+            'delete' => array('perm_template'),
+            'deleteSelection' => array('perm_template'),
+            'duplicate' => array('perm_template'),
+            'enable' => array('perm_template'),
+            'disable' => array('perm_template'),
+            'export' => array('*'),
+            'import' => array('perm_template'),
+            'instantiate' => array('perm_add'),
+            'preview' => array('perm_template'),
+            'validate_definition' => array('perm_template'),
+            // Library updates affect every org on the instance — site_admin only.
+            'update' => array(),
+            'library_status' => array(),
         ),
         'events' => array(
             'add' => array('perm_add'),
-            'addIOC' => array('perm_add'),
             'addTag' => array('perm_tagger'),
             'add_misp_export' => array('perm_modify'),
+            'aiActions' => array('perm_ai_tools'),
+            'aiExtractIndicators' => array('perm_ai_tools'),
+            'aiRecommendTags' => array('perm_ai_tools'),
+            'aiSummarize' => array('perm_ai_tools'),
             'alert' => array('perm_publish'),
             'automation' => array('perm_auth'),
+            'cardElements' => array('*'),
             'checkLocks' => array('perm_add'),
             'checkPublishedStatus' => array('*'),
-            'checkuuid' => array('perm_sync'),
             'contact' => array('*'),
+            'correlatedAttributes' => array('*'),
+            'correlationCounts' => array('*'),
             'csv' => array('*'),
             'cullEmptyEvents' => array(),
-            'delegation_index' => array('*'),
             'delete' => array('perm_add'),
-            'deleteNode' => array('*'),
-            'dot' => array(),
-            'downloadExport' => array('*'),
-            'downloadOpenIOCEvent' => array('*'),
             'edit' => array('perm_add'),
+            'editEventTags' => array('perm_tagger'),
+            'editEventTagRelationships' => array('perm_tagger'),
+            'editEventGalaxies' => array('perm_tagger'),
+            'editEventGalaxyRelationships' => array('perm_tagger'),
             'enrichEvent' => array('perm_add'),
-            'export' => array('*'),
             'exportChoice' => array('*'),
             'exportModule' => array('*'),
             'filterEventIdsForPush' => array('perm_sync'),
@@ -309,23 +455,18 @@ class ACLComponent extends Component
             'freeTextImport' => array('perm_add'),
             'getEditStrategy' => array('perm_add'),
             'getEventInfoById' => array('*'),
-            'getEventGraphReferences' => array('*'),
-            'getEventGraphTags' => array('*'),
-            'getEventGraphGeneric' => array('*'),
-            'getEventTimeline' => array('*'),
-            'getDistributionGraph' => array('*'),
-            'getReferenceData' => array('*'),
-            'getReferences' => array('*'),
-            'getObjectTemplate' => array('*'),
-            'handleModuleResults' => array('*'),
+            'graph' => array('*'),
+            'handleModuleResults' => array('perm_add'),
             'hids' => array('*'),
             'index' => array('*'),
             'importChoice' => array('*'),
-            'importModule' => array('*'),
-            'massDelete' => array(),
+            'importEvent' => array('perm_modify'),
+            'importModule' => array('perm_add'),
             'merge' => array('perm_modify'),
             'nids' => array('*'),
+            'peek' => array('*'),
             'populate' => array('perm_add'),
+            'populateFrom' => array('perm_add'),
             'proposalEventIndex' => array('*'),
             'protect' => ['perm_add'],
             'publish' => array('perm_publish'),
@@ -333,21 +474,22 @@ class ACLComponent extends Component
             'pushEventToZMQ' => array('perm_publish_zmq'),
             'pushEventToKafka' => array('perm_publish_kafka'),
             'pushProposals' => array('perm_sync'),
+            'queryDescribe' => array('perm_complex_query'),
             'queryEnrichment' => array('perm_add'),
             'recorrelateEvent' => [],
-            'recoverEvent' => array(),
-            'removePivot' => array('*'),
             'removeTag' => array('perm_tagger'),
-            'reportValidationIssuesEvents' => array(),
-            'restoreDeletedEvents' => array(),
             'restSearch' => array('*'),
             'restSearchExport' => array('*'),
             'runTaxonomyExclusivityCheck' => array('*'),
             'runWorkflow' => array(),
+            // The Pivot Explorer's Save of enrichment results; the event
+            // itself is checked in the action.
+            'saveEnrichment' => array('perm_add'),
             'saveFreeText' => array('perm_add'),
+            'searchGalaxyClusters' => array('*'),
             'stix' => array('*'),
             'stix2' => array('*'),
-            'strposarray' => array(),
+            'taggedEvents' => array('*'),
             'toggleCorrelation' => array('perm_add'),
             'unprotect' => ['perm_add'],
             'unpublish' => array('perm_modify'),
@@ -356,19 +498,31 @@ class ACLComponent extends Component
             'upload_sample' => array('AND' => array('perm_auth', 'perm_add')),
             'upload_stix' => array('perm_modify'),
             'view' => array('*'),
-            'view2' => array('theming_enabled'),
-            'viewAttributes' => array('theming_enabled'),
-            'viewClusterRelations' => array('*'),
-            'viewObjects' => array('theming_enabled'),
-            'viewRelatedEvents' => array('theming_enabled'),
-            'viewWarninglistHits' => array('theming_enabled'),
-            'viewEventAttributes' => array('*'),
-            'viewGraph' => array('*'),
+            'view1' => array('*'),
+            'view2' => array('*'),
+            'viewAttributes' => array('*'),
+            'viewObjects' => array('*'),
+            'viewEventReports' => array('*'),
+            'viewEventTags' => array('*'),
+            'viewEventMarkings' => array('*'),
+            'viewEventGalaxies' => array('*'),
+            'viewEventInventory' => array('*'),
+            'viewEventObjectViews' => array('*'),
+            'viewEventContext' => array('*'),
+            'viewEventMatrix' => array('*'),
+            'viewEventGalaxyMatrix' => array('*'),
+            'viewEventOverviewGraph' => array('*'),
+            'viewEventActivity' => array('*'),
+            'viewEventTimeline' => array('*'),
+            'viewAttachments' => array('*'),
+            'viewEventSightings' => array('*'),
+            'viewEventPictures' => array('*'),
+            'viewRelatedEvents' => array('*'),
+            'viewWarninglistHits' => array('*'),
             'viewGalaxyMatrix' => array('*'),
             'xml' => array('*'),
             'addEventLock' => ['perm_auth'],
             'removeEventLock' => ['perm_auth'],
-            'generateCount' => array(),
         ),
         'favouriteTags' => array(
             'toggle' => array('*'),
@@ -379,19 +533,27 @@ class ACLComponent extends Component
             'cacheFeeds' => array(),
             'compareFeeds' => ['*'],
             'delete' => array(),
+            'deleteSelection' => ['perm_site_admin'],
             'disable' => array(),
             'edit' => array(),
             'enable' => array(),
             'feedCoverage' => ['host_org_user'],
             'fetchFromAllFeeds' => array(),
             'fetchFromFeed' => array(),
+            'fetchSelectedFeeds' => ['perm_site_admin'],
             'fetchSelectedFromFreetextIndex' => array(),
             'getEvent' => array(),
-            'importFeeds' => array(),
+            'getSelectedEvents' => ['perm_site_admin'],
+            'importFeeds' => ['perm_site_admin'],
             'index' => ['*'],
             'loadDefaultFeeds' => array(),
+            'manifestEvents' => ['*'],
             'previewEvent' => ['*'],
+            'previewEventAttributes' => ['*'],
+            'previewEventObjects' => ['*'],
             'previewIndex' => ['*'],
+            'previewIndexCounts' => ['*'],
+            'railCard' => ['host_org_user'],
             'searchCaches' => ['*'],
             'toggleSelected' => array(),
             'view' => ['host_org_user'],
@@ -402,88 +564,105 @@ class ACLComponent extends Component
             'add' => array('perm_galaxy_editor'),
             'edit' => array('perm_galaxy_editor'),
             'delete' => array('perm_galaxy_editor'),
+            'deleteSelection' => array('perm_galaxy_editor'),
             'disable' => array(),
             'enable' => array(),
+            'massEnable' => array('perm_site_admin'),
+            'massDisable' => array('perm_site_admin'),
+            'toggleEnable' => array('perm_site_admin'),
             'export' => array('*'),
-            'forkTree' => array('*'),
             'index' => array('*'),
             'import' => array('perm_galaxy_editor'),
+            'pickerMatrix' => array('*'),
+            'pickerScopes' => array('*'),
             'pushCluster' => array('perm_sync'),
-            'relationsGraph' => array('*'),
             'selectGalaxy' => array('perm_tagger'),
             'selectGalaxyNamespace' => array('perm_tagger'),
             'selectCluster' => array('perm_tagger'),
             'showGalaxies' => array('*'),
             'toggle' => array(),
             'update' => array(),
+            'railCard' => array('*'),
             'view' => array('*'),
-            'viewGraph' => array('*'),
+            'viewMatrix' => array('*'),
             'wipe_default' => array(),
         ),
         'galaxyClusterBlocklists' => array(
             'add' => array(),
             'delete' => array(),
+            'deleteSelection' => array(),
             'edit' => array(),
             'index' => array(),
-            'massDelete' => array(),
         ),
         'galaxyClusters' => array(
             'add' => array('perm_galaxy_editor'),
             'delete' => array('perm_galaxy_editor'),
+            'deleteSelection' => array('perm_galaxy_editor'),
             'detach' => array('perm_tagger'),
             'edit' => array('perm_galaxy_editor'),
             'export_for_misp_galaxy' => array('*'),
+            'graph' => array('*'),
             'index' => array('*'),
-            'publish' => array('perm_galaxy_editor'),
+            'pickerSearch' => array('*'),
+            'publish' => array('AND' => ['perm_galaxy_editor', 'perm_publish']),
+            'queryDescribe' => array('perm_complex_query'),
+            'railCard' => array('*'),
             'restore' => array('perm_galaxy_editor'),
+            'relatedClusters' => array('*'),
             'restSearch' => array('*'),
-            'unpublish' => array('perm_galaxy_editor'),
+            'search' => array('*'),
+            'unpublish' => array('AND' => ['perm_galaxy_editor', 'perm_publish']),
             'updateCluster' => array('perm_galaxy_editor'),
             'view' => array('*'),
-            'viewCyCatRelations' => array('*'),
-            'viewGalaxyMatrix' => array('*'),
+            'viewMatrix' => array('*'),
             'viewRelations' => array('*'),
             'viewRelationTree' => array('*'),
         ),
         'galaxyClusterRelations' => array(
             'add' => array('perm_galaxy_editor'),
             'delete' => array('perm_galaxy_editor'),
+            'deleteSelection' => array('perm_galaxy_editor'),
             'edit' => array('perm_galaxy_editor'),
             'index' => array('*'),
             'view' => array('*'),
         ),
         'galaxyElements' => array(
             'delete' => array('perm_galaxy_editor'),
+            'deleteSelection' => array('perm_galaxy_editor'),
+            'edit' => array('perm_galaxy_editor'),
             'flattenJson' => array('perm_galaxy_editor'),
             'index' => array('*'),
         ),
         'jobs' => array(
-            'cache' => array('*'),
             'getError' => array(),
             'getGenerateCorrelationProgress' => array(),
             'getProgress' => array('*'),
             'index' => array(),
-            'clearJobs' => array()
+            'clearJobs' => array(),
+            'deleteSelection' => array('perm_site_admin'),
         ),
         'logs' => array(
             'admin_index' => array('perm_audit'),
-            'search' => array('perm_audit'),
             'event_index' => array('*'),
             'returnDates' => array('*'),
-            'testForStolenAttributes' => array(),
-            'pruneUpdateLogs' => array(),
             'index' => array('perm_audit')
         ),
         'auditLogs' => [
             'admin_index' => ['perm_audit'],
-            'fullChange' => ['perm_audit'],
             'eventIndex' => ['*'],
+            'eventHistory' => ['*'],
+            'valueHistory' => ['*'],
             'returnDates' => ['*'],
         ],
         'accessLogs' => [
             'admin_index' => [],
             'admin_request' => [],
             'admin_queryLog' => [],
+        ],
+        'mispql' => [
+            'explain' => ['perm_complex_query'],
+            'index' => ['perm_complex_query'],
+            'run' => ['perm_complex_query'],
         ],
         'modules' => array(
             'index' => array('perm_auth'),
@@ -493,40 +672,48 @@ class ACLComponent extends Component
             'add' => array(),
             'edit' => array(),
             'delete' => array(),
+            'deleteSelection' => array(),
             'admin_index' => array(),
             'index' => ['*'],
         ),
         'noticelists' => array(
             'delete' => array(),
+            'deleteSelection' => array(),
             'enableNoticelist' => array(),
+            'massEnable' => array('perm_site_admin'),
+            'massDisable' => array('perm_site_admin'),
             'getToggleField' => array(),
             'index' => array('*'),
             'toggleEnable' => array(),
             'update' => array(),
             'view' => array('*'),
+            'notices' => array('*'),
             'preview_entries' => array('*')
         ),
         'objects' => array(
             'add' => array('perm_add'),
-            'addValueField' => array('perm_add'),
             'delete' => array('perm_add'),
+            'deleteSelection' => array('perm_add'),
             'edit' => array('perm_add'),
             'get_row' => array('perm_add'),
-            'orphanedObjectDiagnostics' => array(),
+            'index' => array('*'),
+            'indexCard' => array('*'),
+            'queryDescribe' => array('perm_complex_query'),
             'editField' => array('perm_add'),
             'fetchEditForm' => array('perm_add'),
             'fetchViewValue' => array('*'),
             'quickAddAttributeForm' => array('perm_add'),
-            'quickFetchTemplateWithValidObjectAttributes' => array('perm_add'),
+            'restore' => array('perm_add'),
             'restSearch' => array('*'),
+            'surroundings' => ['*'],
             'proposeObjectsFromAttributes' => array('*'),
-            'groupAttributesIntoObject' => array('perm_add'),
-            'revise_object' => array('perm_add'),
+            'similar_objects' => array('perm_add'),
             'view' => array('*'),
             'viewAnalystData' => ['*'],
             'createFromFreetext' => ['perm_add'],
         ),
         'objectReferences' => array(
+            'targets' => array('perm_add'),
             'add' => array('perm_add'),
             'bulkAdd' => array('perm_add'),
             'delete' => array('perm_add'),
@@ -535,10 +722,11 @@ class ACLComponent extends Component
         'objectTemplates' => array(
             'activate' => array(),
             'delete' => array('perm_object_template'),
+            'deleteSelection' => array('perm_object_template'),
+            'toggleActive' => array('perm_object_template'),
             'getToggleField' => array(),
             'getRaw' => array('perm_object_template'),
-            'objectChoice' => array('*'),
-            'objectMetaChoice' => array('perm_add'),
+            'railCard' => array('*'),
             'view' => array('*'),
             'index' => array('*'),
             'update' => array(),
@@ -551,73 +739,77 @@ class ACLComponent extends Component
             'index' => array('*'),
             'add' => array(),
             'delete' => array(),
+            'deleteSelection' => array('perm_site_admin'),
+            'massHighlight'  => array('perm_site_admin'),
+            'massRemoveHighlight'  => array('perm_site_admin'),
             'edit' => array(),
             'toggleHighlighted' => array(),
         ),
         'orgBlocklists' => array(
             'add' => array(),
             'delete' => array(),
+            'deleteSelection' => array(),
             'edit' => array(),
             'index' => array(),
         ),
         'organisations' => array(
             'admin_add' => array(),
             'admin_delete' => array(),
+            'admin_deleteSelection' => array('perm_site_admin'),
             'admin_edit' => array(),
             'admin_generateuuid' => array(),
             'admin_merge' => array(),
             'fetchOrgsForSG' => array('perm_sharing_group'),
-            'fetchSGOrgRow' => array('*'),
             'getOrgLogo' => array('*'),
-            'getUUIDs' => array('perm_sync'),
             'index' => ['organisation_index'],
+            'pickerSearch' => array('*'),
+            'queryDescribe' => ['AND' => ['perm_complex_query', 'organisation_index']],
+            'railCard' => array('*'),
+            'restSearch' => ['AND' => ['perm_complex_query', 'organisation_index']],
             'view' => array('*'),
         ),
         'pages' => array(
             'display' => array('*'),
         ),
-        'posts' => array(
-            'add' => ['AND' => ['not_read_only_authkey', 'discussion_enabled', 'perm_add']],
-            'delete' => ['AND' => ['not_read_only_authkey', 'discussion_enabled', 'perm_add']],
-            'edit' => ['AND' => ['not_read_only_authkey', 'discussion_enabled', 'perm_add']],
-            'pushMessageToZMQ' => array()
-        ),
         'regexp' => array(
             'admin_add' => array('perm_regexp_access'),
             'admin_clean' => array(),
             'admin_delete' => array('perm_regexp_access'),
+            'admin_deleteSelection' => ['perm_regexp_access'],
             'admin_edit' => array('perm_regexp_access'),
             'admin_index' => array('perm_regexp_access'),
-            'cleanRegexModifiers' => array(),
             'index' => array('*'),
         ),
         'restClientHistory' => array(
             'delete' => array('not_read_only_authkey'),
-            'index' => array('*')
+            'index' => array('not_read_only_authkey')
         ),
         'roles' => array(
             'admin_add' => array(),
             'admin_delete' => array(),
+            'admin_deleteSelection' => array('perm_site_admin'),
             'admin_edit' => array(),
             'admin_set_default' => array(),
+            'admin_togglePermission' => array('perm_site_admin'),
             'index' => array('*'),
             'view' => array('*'),
         ),
         'servers' => array(
             'add' => array(),
+            'aiDryRun' => array(),
             'dbSchemaDiagnostic' => array(),
             'dbConfiguration' => array(),
             'cache' => array(),
             'changePriority' => array(),
             'checkout' => array(),
             'clearWorkerQueue' => array(),
-            'createSync' => array('perm_sync'),
+            'compareServers' => array(),
             'delete' => array(),
+            'deleteSelection' => ['perm_site_admin'],
             'deleteFile' => array(),
             'edit' => array(),
             'eventBlockRule' => array(),
             'fetchServersForSG' => array('perm_sharing_group'),
-            'filterEventIndex' => array(),
             'getAvailableSyncFilteringRules' => array('*'),
             'getInstanceUUID' => array('perm_sync'),
             'getPyMISPVersion' => array('*'),
@@ -628,27 +820,35 @@ class ACLComponent extends Component
             'getWorkers' => array(),
             'getVersion' => array('perm_auth'),
             'idTranslator' => ['host_org_user'],
-            'import' => array(),
             'index' => array(),
             'ipUser' => ['perm_site_admin'],
+            'localPickerSearch' => array(),
             'ondemandAction' => array(),
             'postTest' => array('*'),
-            'previewEvent' => array(),
-            'previewIndex' => array(),
-            'compareServers' => [],
+            'previewEvent' => ['host_org_user'],
+            'previewEventAttributes' => ['host_org_user'],
+            'previewEventObjects' => ['host_org_user'],
+            'previewIndex' => ['host_org_user'],
+            'previewIndexCounts' => ['host_org_user'],
+            'previewPullRules' => array(),
+            'previewPushRules' => array(),
             'pull' => array(),
+            'pullFilterCatalogue' => array(),
+            'pullSelectedEvents' => ['perm_site_admin'],
             'purgeSessions' => array(),
             'push' => array(),
+            'pushFilterCatalogue' => array(),
             'queryAvailableSyncFilteringRules' => array(),
             'releaseUpdateLock' => array(),
+            'remotePickerSearch' => array(),
             'resetRemoteAuthKey' => array(),
             'removeOrphanedCorrelations' => array(),
             'restartDeadWorkers' => array(),
             'restartWorkers' => array(),
+            'serverDiagnostic' => ['perm_site_admin'],
             'serverSettings' => array(),
             'serverSettingsEdit' => array(),
             'serverSettingsReloadSetting' => array(),
-            'serverSign' => ['perm_server_sign'],
             'startWorker' => array(),
             'startZeroMQServer' => array(),
             'statusZeroMQServer' => array(),
@@ -661,26 +861,18 @@ class ACLComponent extends Component
             'updateProgress' => array(),
             'updateSubmodule' => array(),
             'uploadFile' => array(),
-            'killAllWorkers' => [],
             'cspReport' => ['*'],
-            'pruneDuplicateUUIDs' => array(),
-            'removeDuplicateEvents' => array(),
-            'upgrade2324' => array(),
             'cleanModelCaches' => array(),
-            'updateDatabase' => array(),
-            'rest' => ['perm_auth'],
         ),
         'shadowAttributes' => array(
             'accept' => array('perm_add'),
             'acceptSelected' => array('perm_add'),
             'add' => array('perm_add'),
-            'add_attachment' => array('perm_add'),
             'delete' => array('perm_add'),
             'discard' => array('perm_add'),
             'discardSelected' => array('perm_add'),
             'download' => array('*'),
             'edit' => array('perm_add'),
-            'generateCorrelation' => array(),
             'index' => array('*'),
             'view' => array('*'),
             'viewPicture' => array('*'),
@@ -688,12 +880,14 @@ class ACLComponent extends Component
         'sharingGroupBlueprints' => array(
             'add' => array('perm_sharing_group'),
             'delete' => array('perm_sharing_group'),
+            'deleteSelection' => ['perm_sharing_group'],
             'detach' => array('perm_sharing_group'),
             'edit' => array('perm_sharing_group'),
             'encodeSyncRule' => ['perm_site_admin'],
             'execute' => array('perm_sharing_group'),
             'generateUuidList' => ['perm_sharing_group'],
             'index' => array('perm_sharing_group'),
+            'railCard' => array('perm_sharing_group'),
             'view' => array('perm_sharing_group'),
             'viewOrgs' => array('perm_sharing_group'),
         ),
@@ -702,8 +896,12 @@ class ACLComponent extends Component
             'addServer' => array('perm_sharing_group'),
             'addOrg' => array('perm_sharing_group'),
             'delete' => array('perm_sharing_group'),
+            'deleteSelection' => ['perm_sharing_group'],
             'edit' => array('perm_sharing_group'),
             'index' => array('*'),
+            'peek' => array('*'),
+            'pickerSearch' => array('*'),
+            'railCard' => array('*'),
             'removeServer' => array('perm_sharing_group'),
             'removeOrg' => array('perm_sharing_group'),
             'view' => array('*'),
@@ -712,6 +910,7 @@ class ACLComponent extends Component
             'index' => [],
             'add' => [],
             'delete' => [],
+            'deleteSelection' => [],
             'edit' => []
         ],
         'sightings' => array(
@@ -732,15 +931,19 @@ class ACLComponent extends Component
             'add' => array(),
             'edit' => array(),
             'delete' => array(),
+            'deleteSelection' => ['perm_site_admin'],
             'index' => array(),
             'requestStatus' => array(),
             'search' => array()
         ),
         'tagCollections' => array(
             'add' => array('perm_tag_editor'),
+            'addWithTags' => ['perm_tag_editor'],
             'addTag' => array('perm_tag_editor'),
             'delete' => array('perm_tag_editor'),
+            'deleteSelection' => ['perm_tag_editor'],
             'edit' => array('perm_tag_editor'),
+            'editWithTags' => ['perm_tag_editor'],
             'getRow' => array('perm_tag_editor'),
             'import' => array('perm_tag_editor'),
             'index' => array('*'),
@@ -751,20 +954,25 @@ class ACLComponent extends Component
             'add' => array('perm_tag_editor'),
             'attachTagToObject' => array('perm_tagger'),
             'delete' => array(),
+            'deleteSelection' => array('perm_site_admin'),
             'edit' => array(),
             'index' => array('*'),
             'modifyTagRelationship' => ['perm_tagger'],
+            'pickerScopes' => array('*'),
+            'pickerSearch' => array('*'),
+            'pickerTree' => array('*'),
+            'queryDescribe' => array('perm_complex_query'),
             'quickAdd' => array('perm_tag_editor'),
             'removeTagFromObject' => array('perm_tagger'),
+            'rename' => array(),
+            'restSearch' => array('perm_complex_query'),
             'search' => array('*'),
             'selectTag' => array('perm_tagger'),
             'selectTaxonomy' => array('perm_tagger'),
-            'showEventTag' => array('*'),
             'showAttributeTag' => array('*'),
             'tagStatistics' => array('*'),
             'view' => array('*'),
             'viewGraph' => array('*'),
-            'viewTag' => array('*'),
             'fastIndex' => array('*'),
         ),
         'tasks' => array(
@@ -772,6 +980,7 @@ class ACLComponent extends Component
             'add' => array(),
             'edit' => array(),
             'delete' => array(),
+            'deleteSelection' => array('perm_site_admin'),
             'toggleEnabled' => array(),
             'forceRun' => array(),
             'viewLogs' => array(),
@@ -779,6 +988,7 @@ class ACLComponent extends Component
         'taxonomies' => array(
             'addTag' => array(),
             'delete' => array(),
+            'deleteSelection' => array('perm_site_admin'),
             'disable' => array(),
             'disableTag' => array(),
             'enable' => array(),
@@ -787,14 +997,22 @@ class ACLComponent extends Component
             'taxonomyMassConfirmation' => array('perm_tagger'),
             'taxonomyMassHide' => array('perm_tagger'),
             'taxonomyMassUnhide' => array('perm_tagger'),
+            'toggleEnable' => array('perm_site_admin'),
             'toggleRequired' => array(),
             'toggleHighlighted' => array(),
+            'massEnable'  => array('perm_site_admin'),
+            'massDisable'  => array('perm_site_admin'),
+            'massRequire'  => array('perm_site_admin'),
+            'massOptional'  => array('perm_site_admin'),
+            'massHighlight'  => array('perm_site_admin'),
+            'massRemoveHighlight'  => array('perm_site_admin'),
             'update' => array(),
             'import' => [],
             'export' => ['*'],
+            'railCard' => array('*'),
             'view' => array('*'),
-            'unhideTag' => array('perm_tagger'),
-            'hideTag' => array('perm_tagger'),
+            'unhideTag' => array('perm_tag_editor'),
+            'hideTag' => array('perm_tag_editor'),
             'normalizeCustomTagsToTaxonomyFormat' => [],
         ),
         'taxiiServers' => [
@@ -805,36 +1023,12 @@ class ACLComponent extends Component
             'objectsIndex' => ['perm_site_admin'],
             'objectView' => ['perm_site_admin'],
             'delete' => ['perm_site_admin'],
+            'deleteSelection' => ['perm_site_admin'],
             'view' => ['perm_site_admin'],
             'push' => ['perm_site_admin'],
             'getRoot' => ['perm_site_admin'],
             'getCollections' => ['perm_site_admin']
         ],
-        'templateElements' => array(
-            'add' => array('perm_template'),
-            'delete' => array('perm_template'),
-            'edit' => array('perm_template'),
-            'index' => array('*'),
-            'templateElementAddChoices' => array('perm_template'),
-        ),
-        'templates' => array(
-            'add' => array('perm_template'),
-            'delete' => array('perm_template'),
-            'deleteTemporaryFile' => array('perm_add'),
-            'edit' => array('perm_template'),
-            'index' => array('*'),
-            'populateEventFromTemplate' => array('perm_add'),
-            'saveElementSorting' => array('perm_template'),
-            'submitEventPopulation' => array('perm_add'),
-            'templateChoices' => array('*'),
-            'uploadFile' => array('*'),
-            'view' => array('*'),
-        ),
-        'threads' => array(
-            'index' => array('discussion_enabled'),
-            'view' => array('discussion_enabled'),
-            'viewEvent' => array('discussion_enabled'),
-        ),
         'users' => array(
             'acceptRegistrations' => array(),
             'admin_add' => ['AND' => ['perm_admin', 'add_user_enabled']],
@@ -848,11 +1042,8 @@ class ACLComponent extends Component
             'admin_monitor' => array(),
             'admin_quickEmail' => array('perm_admin'),
             'admin_view' => array('perm_admin'),
-            'attributehistogram' => array('*'),
             'change_pw' => ['AND' => ['self_management_enabled', 'password_change_enabled', 'not_read_only_authkey']],
-            'checkAndCorrectPgps' => array(),
             'checkIfLoggedIn' => array('*'),
-            'dashboard' => array('*'),
             'discardRegistrations' => array(),
             'downloadTerms' => array('*'),
             'edit' => array('self_management_enabled'),
@@ -872,6 +1063,9 @@ class ACLComponent extends Component
             'logout' => array('*'),
             'logout401' => array('*'),
             'notificationSettings' => ['*'],
+            'onboarding' => array('*'),
+            'onboardingSeen' => array('*'),
+            'periodicSummaryMatrix' => ['*'],
             'password_reset' => ['AND' => ['password_forgotten_enabled', 'password_change_enabled']],
             'register' => array('*'),
             'registrations' => array(),
@@ -882,14 +1076,13 @@ class ACLComponent extends Component
             'statistics' => array('*'),
             'tagStatisticsGraph' => array('*'),
             'terms' => array('*'),
-            'updateLoginTime' => array('*'),
-            'updateToAdvancedAuthKeys' => array(),
             'userIp' => [],
             'verifyCertificate' => array(),
             'verifyGPG' => array(),
             'view' => array('*'),
             'viewPeriodicSummary' => ['*'],
             'getGpgPublicKey' => array('*'),
+            'getSmimeCertificate' => ['*'],
             'unsubscribe' => ['*'],
             'view_login_history' => ['*']
         ),
@@ -905,16 +1098,108 @@ class ACLComponent extends Component
             'setSetting' => array('not_read_only_authkey'),
             'getSetting' => array('*'),
             'delete' => array('not_read_only_authkey'),
+            'deleteSelection' => array('not_read_only_authkey'),
             'setHomePage' => array('not_read_only_authkey'),
             'eventIndexColumnToggle' => ['*'],
-            'setTheme' => ['*'],
+            'setBootstrapTheme' => ['*'],
+            'setEventTemplateUserFormMode' => ['*']
+        ),
+        // Value Intelligence. Read-only and aggregate-only, so any role may
+        // look; per-row ACL is enforced by the model calls behind each
+        // panel.
+        'values' => array(
+            // The page in front of the profile, and the box on it. Same
+            // reasoning as the rest of this block: read-only, and every
+            // per-row ACL is enforced by the model call behind it — the
+            // resolver's existence probe is `buildConditions`-scoped,
+            // so it can only answer about records the reader may see.
+            'index' => array('*'),
+            'resolve' => array('*'),
+            'triage' => array('*'),
+            'assess' => array('*'),
+            'matches' => array('*'),
+            'view' => array('*'),
+            'viewOccurrences' => array('*'),
+            'viewReporting' => array('*'),
+            'viewContext' => array('*'),
+            'viewAnalystPreview' => array('*'),
+            'viewVerdictCard' => array('*'),
+            'viewHoverCard' => array('*'),
+            'viewHoverEnrichment' => array('*'),
+            'viewSightings' => array('*'),
+            'viewLifecycle' => array('*'),
+            'viewMatrix' => array('*'),
+            'viewGalaxyMatrix' => array('*'),
+            'viewExternal' => array('*'),
+            'viewVerdict' => array('*'),
+            'viewVerdictAside' => array('*'),
+            'viewEnrichmentBreakdown' => array('*'),
+            // The five content tabs. Listed here rather than per tab phase
+            // so a tab lands as one controller-plus-element change: an
+            // action missing from this list is a 403 behind a spinner that
+            // never resolves, and a site admin never sees it.
+            'viewOccurrenceTable' => array('*'),
+            'viewSightingChart' => array('*'),
+            'viewSightingList' => array('*'),
+            'viewRelevance' => array('*'),
+            'viewSightingReporters' => array('*'),
+            'viewSightingAdd' => array('*'),
+            'viewRelationCooccurrence' => array('*'),
+            'viewRelationDated' => array('*'),
+            'viewRelationNearMatch' => array('*'),
+            'viewRelationAsserted' => array('*'),
+            'viewRelationExternal' => array('*'),
+            'viewRelationReferences' => array('*'),
+            'viewRelationGraph' => array('*'),
+            'graph' => array('*'),
+            'graphOccurrences' => array('*'),
+            'viewRelationThreats' => array('*'),
+            'viewRelationSettings' => array('*'),
+            'viewEnrichment' => array('*'),
+            'viewEnrichmentFinding' => array('*'),
+            'viewEnrichmentFindings' => array('*'),
+            'viewEnrichmentItems' => array('*'),
+            'viewEnrichmentKnown' => array('*'),
+            'viewEnrichmentKnownEvents' => array('*'),
+            // Running a module is the one action on this page that
+            // leaves the building, and MISP's own bar for querying one
+            // at all is `perm_add` — both `attributes/hoverEnrichment`
+            // and `events/queryEnrichment` carry it. The catalogue
+            // above it stays readable to everyone: what *could* be
+            // asked is not a secret, and the control renders disabled.
+            'viewEnrichmentPanel' => array('*'),
+            'viewEnrichmentRun' => array('perm_add'),
+            // Same bar as the run it is: the Overview's chips are one
+            // module query each, at the same endpoint's price.
+            'viewEnrichmentBadge' => array('perm_add'),
+            // The Pivot Explorer's Enrich pivot: offered only to readers
+            // who may run a module, stored answers included.
+            'enrichmentTypes' => array('perm_add'),
+            'enrichmentStored' => array('perm_add'),
+            'enrichmentRun' => array('perm_add'),
+            'newEvent' => array('perm_add'),
+            'createEvent' => array('perm_add'),
+            'viewAnalystStanding' => array('*'),
+            'viewAnalystThread' => array('*'),
+            'viewAnalystProposals' => array('*'),
+            'viewAnalystReports' => array('*'),
+            'viewAnalystComments' => array('*'),
+            'viewTimeline' => array('*'),
+            'search' => array('*'),
+            'delete' => array(),
         ),
         'warninglists' => array(
             'checkValue' => ['*'],
             'delete' => ['perm_warninglist'],
+            'entries' => ['*'],
+            'deleteSelection' => ['perm_warninglist'],
             'enableWarninglist' => ['perm_warninglist'],
+            'massEnable' => ['perm_warninglist'],
+            'massDisable' => ['perm_warninglist'],
             'getToggleField' => ['perm_warninglist'],
             'index' => array('*'),
+            'railCard' => ['*'],
+            'testValue' => ['*'],
             'toggleEnable' => ['perm_warninglist'],
             'update' => array(),
             'view' => array('*'),
@@ -930,12 +1215,16 @@ class ACLComponent extends Component
             'rebuildRedis' => [],
             'edit' => [],
             'delete' => [],
+            'deleteSelection' => ['perm_site_admin'],
             'view' => [],
             'editor' => [],
             'triggers' => [],
             'moduleIndex' => [],
             'moduleView' => [],
             'toggleModule' => [],
+            'massToggleTrigger' => ['perm_site_admin'],
+            'massToggleModule' => ['perm_site_admin'],
+            'toggleDebugMode' => ['perm_site_admin'],
             'checkGraph' => [],
             'executeWorkflow' => [],
             'debugToggleField' => [],
@@ -945,6 +1234,7 @@ class ACLComponent extends Component
         'workflowBlueprints' => [
             'add' => [],
             'delete' => [],
+            'deleteSelection' => [],
             'edit' => [],
             'export' => [],
             'import' => [],
@@ -952,13 +1242,6 @@ class ACLComponent extends Component
             'update' => [],
             'view' => [],
         ],
-        'allowedlists' => array(
-            'admin_add' => array('perm_regexp_access'),
-            'admin_delete' => array('perm_regexp_access'),
-            'admin_edit' => array('perm_regexp_access'),
-            'admin_index' => array('perm_regexp_access'),
-            'index' => array('*'),
-        ),
         'eventGraph' => array(
             'view' => array('*'),
             'viewPicture' => array('*'),
@@ -1006,23 +1289,27 @@ class ACLComponent extends Component
             return true;
         };
         $this->dynamicChecks['add_user_enabled'] = function (array $user) {
-            if (Configure::read('MISP.disable_user_add') && !$user['Role']['perm_site_admin']) {
+            if (!empty($user['Role']['perm_site_admin'])) {
+                return true;
+            }
+            if (Configure::read('MISP.disable_user_add')) {
                 throw new ForbiddenException('Adding users has been disabled on this instance.');
+            }
+            if (User::externalAuthEnabled()) {
+                throw new ForbiddenException('Only site admins can add users while external authentication is configured.');
             }
             return true;
         };
         $this->dynamicChecks['delegation_enabled'] = function (array $user) {
             return (bool)Configure::read('MISP.delegation');
         };
-        $this->dynamicChecks['discussion_enabled'] = function (array $user) {
-            return !Configure::read('MISP.discussion_disable');
-        };
         // Returns true if current user is not using advanced auth key or if authkey is not read only
         $this->dynamicChecks['not_read_only_authkey'] = function (array $user) {
             return !isset($user['authkey_read_only']) || !$user['authkey_read_only'];
         };
-        $this->dynamicChecks['theming_enabled'] = function (array $user) {
-            return (bool)Configure::read('MISP.enable_themes');
+        // The ACL evaluator does not nest, so an OR-ed pair used inside an AND has to be a dynamic check
+        $this->dynamicChecks['perm_decaying_or_admin'] = function (array $user) {
+            return (bool)($user['Role']['perm_admin'] || $user['Role']['perm_decaying']);
         };
         // If `Security.hide_organisation_index_from_users` is enabled, only user with sharing group permission can see org index
         $this->dynamicChecks['organisation_index'] = function (array $user) {
@@ -1048,6 +1335,9 @@ class ACLComponent extends Component
         if ($user['Role']['perm_site_admin']) {
             return true;
         }
+        if ($this->isProtectedFromSyncUser($user, $event)) {
+            return false;
+        }
         if ($user['Role']['perm_modify_org'] && $event['Event']['orgc_id'] == $user['org_id']) {
             return true;
         }
@@ -1055,6 +1345,17 @@ class ACLComponent extends Component
             return true;
         }
         return false;
+    }
+
+    /**
+     * @param array $user
+     * @param array $event
+     * @return bool
+     * @see Event::isProtectedFromSyncUser()
+     */
+    private function isProtectedFromSyncUser(array $user, array $event)
+    {
+        return ClassRegistry::init('Event')->isProtectedFromSyncUser($user, $event);
     }
 
     /**
@@ -1072,6 +1373,9 @@ class ACLComponent extends Component
         if ($user['Role']['perm_site_admin']) {
             return true;
         }
+        if ($this->isProtectedFromSyncUser($user, $event)) {
+            return false;
+        }
         if ($user['Role']['perm_publish'] && $event['Event']['orgc_id'] == $user['org_id']) {
             return true;
         }
@@ -1080,6 +1384,8 @@ class ACLComponent extends Component
 
     /**
      * Returns true if user can add or remove tags for given event.
+     * The host org may set local tags on whatever is passed here: load the
+     * event or attribute with the user's visibility applied first.
      *
      * @param array $user
      * @param array $event
@@ -1102,7 +1408,11 @@ class ACLComponent extends Component
         if ($this->canModifyEvent($user, $event)) {
             return true; // full access
         }
-        if ($isTagLocal && $this->hostOrgId === (int)$user['org_id']) {
+        if (
+            $isTagLocal &&
+            $this->hostOrgId === (int)$user['org_id'] &&
+            !$this->isProtectedFromSyncUser($user, $event)
+        ) {
             return true;
         }
         return false;
@@ -1265,6 +1575,46 @@ class ACLComponent extends Component
         }
         return (bool)$user['Role']['perm_publish'];
     }
+
+
+     /**
+     * @param array $user
+     * @param array $collection
+     * @return bool
+     */
+    public function canModifyCollection(array $user, array $collection)
+    {
+        if (!isset($collection['Collection'])) {
+            throw new InvalidArgumentException('Passed object does not contain a Collection.');
+        }
+        if (!empty($user['Role']['perm_site_admin'])) {
+            return true;
+        }
+        if (!$user['Role']['perm_modify']) {
+            return false;
+        }
+        return $user['org_id'] == $collection['Collection']['org_id'];
+    }
+
+     /**
+     * @param array $user
+     * @param array $warninglist
+     * @return bool
+     */
+    public function canModifyWarninglist(array $user, array $warninglist)
+    {
+        if (!isset($warninglist['Warninglist'])) {
+            throw new InvalidArgumentException('Passed object does not contain a Warninglist.');
+        }
+        if (!empty($user['Role']['perm_site_admin'])) {
+            return true;
+        }
+        if (!empty($user['Role']['perm_warninglist'])) {
+            return true;
+        }
+        return false;
+    }
+
 
     private function __checkLoggedActions($user, $controller, $action)
     {

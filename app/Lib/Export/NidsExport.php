@@ -132,14 +132,14 @@ abstract class NidsExport
             if (!empty($item['AttributeTag'])) {
                 foreach ($item['AttributeTag'] as $tag_attr) {
                     if (array_key_exists('name', $tag_attr['Tag'])) {
-                        $tagsArray[] = $tag_attr['Tag']['name'];
+                        $tagsArray[] = self::escapeMsgText($tag_attr['Tag']['name']);
                     }
                 }
             }
             if (!empty($item['Event']['EventTag'])) {
                 foreach ($item['Event']['EventTag'] as $tag_event) {
                     if (array_key_exists('name', $tag_event['Tag'])) {
-                        $tagsArray[] = $tag_event['Tag']['name'];
+                        $tagsArray[] = self::escapeMsgText($tag_event['Tag']['name']);
                     }
                 }
             }
@@ -148,7 +148,7 @@ abstract class NidsExport
             # proto src_ip src_port direction dst_ip dst_port msg rule_content tag sid rev
             $ruleFormatMsg = 'msg: "MISP e' . $item['Event']['id'] . ' [' . $ruleFormatMsgTags . '] %s"';
             $ruleFormatReference = 'reference:url,' . Configure::read('MISP.baseurl') . '/events/view/' . $item['Event']['id'];
-            $ruleFormat = '%salert %s %s %s %s %s %s (' . $ruleFormatMsg . '; %s %s classtype:' . $this->classtype . '; sid:%d; rev:%d; priority:' . $item['Event']['threat_level_id'] . '; ' . $ruleFormatReference . ';) ';
+            $ruleFormat = 'alert %s %s %s %s %s %s (' . $ruleFormatMsg . '; %s %s classtype:' . $this->classtype . '; sid:%d; rev:%d; priority:' . $item['Event']['threat_level_id'] . '; ' . $ruleFormatReference . ';) ';
 
             $sid = $startSid + ($item['Attribute']['id'] * 10); // leave 9 possible rules per attribute type
             $sid++;
@@ -250,14 +250,13 @@ abstract class NidsExport
 
         $this->rules[] = sprintf(
             $ruleFormat,
-            false,
             $attributes['layer4-protocol'],                     // proto
             $attributes['ip-src'],                              // src_ip
             $attributes['src-port'],                            // src_port
             '->',                                               // direction
             $attributes['ip-dst'],                              // dst_ip
             $attributes['dst-port'],                            // dst_port
-            'Network connection between ' . $attributes['ip-src'] . ' and ' . $attributes['ip-dst'],        // msg
+            'Network connection between ' . self::escapeMsgArg($attributes['ip-src']) . ' and ' . self::escapeMsgArg($attributes['ip-dst']),        // msg
             '',                                                 // rule_content
             '',                                                 // tag
             $sid,                                               // sid
@@ -287,14 +286,13 @@ abstract class NidsExport
 
         $this->rules[] = sprintf(
             $ruleFormat,
-            false,
             $attributes['protocol'],                            // proto
             $attributes['ip-src'],                              // src_ip
             $attributes['src-port'],                            // src_port
             '->',                                               // direction
             $attributes['ip-dst'],                              // dst_ip
             $attributes['dst-port'],                            // dst_port
-            'DDOS attack detected between ' . $attributes['ip-src'] . ' and ' . $attributes['ip-dst'],      // msg
+            'DDOS attack detected between ' . self::escapeMsgArg($attributes['ip-src']) . ' and ' . self::escapeMsgArg($attributes['ip-dst']),      // msg
             '',                                                 // rule_content
             '',                                                 // tag
             $sid,                                               // sid
@@ -328,18 +326,16 @@ abstract class NidsExport
 
     protected function ipDstRule($ruleFormat, $attribute, &$sid)
     {
-        $overruled = $this->checkWhitelist($attribute['value']);
         $ipport = NidsExport::getIpPort($attribute);
         $this->rules[] = sprintf(
             $ruleFormat,
-                ($overruled) ? '#OVERRULED BY WHITELIST# ' : '',
                 'ip',                           // proto
                 '$HOME_NET',                    // src_ip
                 'any',                          // src_port
                 '->',                           // direction
                 $ipport[0],         // dst_ip
                 $ipport[1],                         // dst_port
-                'Outgoing To IP: ' . $attribute['value'],       // msg
+                'Outgoing To IP: ' . self::escapeMsgArg($attribute['value']),       // msg
                 'flow:not_established,to_server; flowbits:isnotset,outbound_ioc; flowbits:set,outbound_ioc;',                             // rule_content
                 '',                             // tag
                 $sid,                           // sid
@@ -349,18 +345,16 @@ abstract class NidsExport
 
     protected function ipSrcRule($ruleFormat, $attribute, &$sid)
     {
-        $overruled = $this->checkWhitelist($attribute['value']);
         $ipport = NidsExport::getIpPort($attribute);
         $this->rules[] = sprintf(
             $ruleFormat,
-                ($overruled) ? '#OVERRULED BY WHITELIST# ' : '',
                 'ip',                           // proto
                 $ipport[0],         // src_ip
                 $ipport[1],                         // src_port
                 '->',                           // direction
                 '$HOME_NET',                    // dst_ip
                 'any',                          // dst_port
-                'Incoming From IP: ' . $attribute['value'],     // msg
+                'Incoming From IP: ' . self::escapeMsgArg($attribute['value']),     // msg
                 '',                             // rule_content
                 '',                             // tag
                 $sid,                           // sid
@@ -370,19 +364,17 @@ abstract class NidsExport
 
     protected function emailSrcRule($ruleFormat, $attribute, &$sid)
     {
-        $overruled = $this->checkWhitelist($attribute['value']);
         $attribute['value'] = NidsExport::replaceIllegalChars($attribute['value']);  // substitute chars not allowed in rule
         $content = 'flow:established,to_server; content:"MAIL FROM|3a|"; nocase; content:"' . $attribute['value'] . '"; fast_pattern; nocase; content:"|0D 0A 0D 0A|"; within:8192;';
         $this->rules[] = sprintf(
             $ruleFormat,
-                ($overruled) ? '#OVERRULED BY WHITELIST# ' : '',
                 'tcp',                          // proto
                 '$EXTERNAL_NET',                // src_ip
                 'any',                          // src_port
                 '->',                           // direction
                 '$SMTP_SERVERS',                // dst_ip
                 '25',                           // dst_port
-                'Source Email Address: ' . $attribute['value'],     // msg
+                'Source Email Address: ' . self::escapeMsgArg($attribute['value']),     // msg
                 $content,                       // rule_content
                 'tag:session,600,seconds;',     // tag
                 $sid,                           // sid
@@ -392,19 +384,17 @@ abstract class NidsExport
 
     protected function emailDstRule($ruleFormat, $attribute, &$sid)
     {
-        $overruled = $this->checkWhitelist($attribute['value']);
         $attribute['value'] = NidsExport::replaceIllegalChars($attribute['value']);  // substitute chars not allowed in rule
         $content = 'flow:established,to_server; content:"RCPT TO|3a|"; nocase; content:"' . $attribute['value'] . '"; fast_pattern; nocase; content:"|0D 0A 0D 0A|"; within:8192;';
         $this->rules[] = sprintf(
             $ruleFormat,
-                ($overruled) ? '#OVERRULED BY WHITELIST# ' : '',
                 'tcp',                          // proto
                 '$EXTERNAL_NET',                // src_ip
                 'any',                          // src_port
                 '->',                           // direction
                 '$SMTP_SERVERS',                // dst_ip
                 '25',                           // dst_port
-                'Destination Email Address: ' . $attribute['value'],    // msg
+                'Destination Email Address: ' . self::escapeMsgArg($attribute['value']),    // msg
                 $content,                       // rule_content
                 'tag:session,600,seconds;',     // tag
                 $sid,                           // sid
@@ -415,12 +405,10 @@ abstract class NidsExport
     protected function emailSubjectRule($ruleFormat, $attribute, &$sid)
     {
         // LATER nids - email-subject rule might not match because of line-wrapping
-        $overruled = $this->checkWhitelist($attribute['value']);
         $attribute['value'] = NidsExport::replaceIllegalChars($attribute['value']);  // substitute chars not allowed in rule
         $content = 'flow:established,to_server; content:"Subject|3a|"; nocase; content:"' . $attribute['value'] . '"; fast_pattern; nocase; content:"|0D 0A 0D 0A|"; within:8192;';
         $this->rules[] = sprintf(
             $ruleFormat,
-                ($overruled) ? '#OVERRULED BY WHITELIST# ' : '',
                 'tcp',                          // proto
                 '$EXTERNAL_NET',                // src_ip
                 'any',                          // src_port
@@ -438,12 +426,10 @@ abstract class NidsExport
     protected function emailAttachmentRule($ruleFormat, $attribute, &$sid)
     {
         // LATER nids - email-attachment rule might not match because of line-wrapping
-        $overruled = $this->checkWhitelist($attribute['value']);
         $attribute['value'] = NidsExport::replaceIllegalChars($attribute['value']);  // substitute chars not allowed in rule
         $content = 'flow:established,to_server; content:"Content-Disposition|3a| attachment|3b| filename|3d 22|"; content:"' . $attribute['value'] . '|22|"; fast_pattern; content:"|0D 0A 0D 0A|"; within:8192;';
         $this->rules[] = sprintf(
             $ruleFormat,
-                ($overruled) ? '#OVERRULED BY WHITELIST# ' : '',
                 'tcp',                          // proto
                 '$EXTERNAL_NET',                // src_ip
                 'any',                          // src_port
@@ -460,19 +446,17 @@ abstract class NidsExport
 
     protected function hostnameRule($ruleFormat, $attribute, &$sid)
     {
-        $overruled = $this->checkWhitelist($attribute['value']);
         $attribute['value'] = NidsExport::replaceIllegalChars($attribute['value']);  // substitute chars not allowed in rule
         $content = 'content:"|01 00 00 01 00 00 00 00 00 01|"; depth:10; offset:2; content:"' . NidsExport::dnsNameToRawFormat($attribute['value'], 'hostname') . '"; fast_pattern; nocase;';
         $this->rules[] = sprintf(
             $ruleFormat,
-                ($overruled) ? '#OVERRULED BY WHITELIST# ' : '',
                 'udp',                          // proto
                 'any',                          // src_ip
                 'any',                          // src_port
                 '->',                           // direction
                 'any',                          // dst_ip
                 '53',                           // dst_port
-                'Hostname: ' . $attribute['value'],     // msg
+                'Hostname: ' . self::escapeMsgArg($attribute['value']),     // msg
                 $content,                       // rule_content
                 '',                             // tag
                 $sid,                           // sid
@@ -481,14 +465,13 @@ abstract class NidsExport
         $sid++;
         $this->rules[] = sprintf(
             $ruleFormat,
-                ($overruled) ? '#OVERRULED BY WHITELIST# ' : '',
                 'tcp',                          // proto
                 'any',                          // src_ip
                 'any',                          // src_port
                 '->',                           // direction
                 'any',                          // dst_ip
                 '53',                           // dst_port
-                'Hostname: ' . $attribute['value'],     // msg
+                'Hostname: ' . self::escapeMsgArg($attribute['value']),     // msg
                 $content. ' flow:established;',         // rule_content
                 '',                             // tag
                 $sid,                           // sid
@@ -499,14 +482,13 @@ abstract class NidsExport
         $content = 'flow:to_server,established; content: "Host|3a| ' . $attribute['value'] . '"; nocase; http_header; pcre: "/(^|[^A-Za-z0-9-\.])' . preg_quote($attribute['value']) . '[^A-Za-z0-9-\.]/H";';
         $this->rules[] = sprintf(
             $ruleFormat,
-            ($overruled) ? '#OVERRULED BY WHITELIST# ' : '',
                 'tcp',                      // proto
                 '$HOME_NET',                    // src_ip
                 'any',                          // src_port
                 '->',                           // direction
                 '$EXTERNAL_NET',                // dst_ip
                 '$HTTP_PORTS',                  // dst_port
-                'Outgoing HTTP Hostname: ' . $attribute['value'],       // msg
+                'Outgoing HTTP Hostname: ' . self::escapeMsgArg($attribute['value']),       // msg
                 $content,                       // rule_content
                 'tag:session,600,seconds;',     // tag
                 $sid,                           // sid
@@ -516,19 +498,17 @@ abstract class NidsExport
 
     protected function domainRule($ruleFormat, $attribute, &$sid)
     {
-        $overruled = $this->checkWhitelist($attribute['value']);
         $attribute['value'] = NidsExport::replaceIllegalChars($attribute['value']);  // substitute chars not allowed in rule
         $content = 'content:"|01 00 00 01 00 00 00 00 00 01|"; depth:10; offset:2; content:"' . NidsExport::dnsNameToRawFormat($attribute['value']) . '"; fast_pattern; nocase;';
         $this->rules[] = sprintf(
             $ruleFormat,
-                ($overruled) ? '#OVERRULED BY WHITELIST# ' : '',
                 'udp',                          // proto
                 'any',                          // src_ip
                 'any',                          // src_port
                 '->',                           // direction
                 'any',                          // dst_ip
                 '53',                           // dst_port
-                'Domain: ' . $attribute['value'],       // msg
+                'Domain: ' . self::escapeMsgArg($attribute['value']),       // msg
                 $content,                       // rule_content
                 '',                             // tag
                 $sid,                           // sid
@@ -537,14 +517,13 @@ abstract class NidsExport
         $sid++;
         $this->rules[] = sprintf(
             $ruleFormat,
-                ($overruled) ? '#OVERRULED BY WHITELIST# ' : '',
                 'tcp',                          // proto
                 'any',                          // src_ip
                 'any',                          // src_port
                 '->',                           // direction
                 'any',                          // dst_ip
                 '53',                           // dst_port
-                'Domain: ' . $attribute['value'],       // msg
+                'Domain: ' . self::escapeMsgArg($attribute['value']),       // msg
                 $content. ' flow:established;',         // rule_content
                 '',                             // tag
                 $sid,                           // sid
@@ -555,14 +534,13 @@ abstract class NidsExport
         $content = 'flow:to_server,established; content: "Host|3a|"; nocase; http_header; content:"' . $attribute['value'] . '"; fast_pattern; nocase; http_header; pcre: "/(^|[^A-Za-z0-9-])' . preg_quote($attribute['value']) . '[^A-Za-z0-9-\.]/H";';
         $this->rules[] = sprintf(
             $ruleFormat,
-            ($overruled) ? '#OVERRULED BY WHITELIST# ' : '',
                 'tcp',                      // proto
                 '$HOME_NET',                    // src_ip
                 'any',                          // src_port
                 '->',                           // direction
                 '$EXTERNAL_NET',                // dst_ip
                 '$HTTP_PORTS',                  // dst_port
-                'Outgoing HTTP Domain: ' . $attribute['value'],     // msg
+                'Outgoing HTTP Domain: ' . self::escapeMsgArg($attribute['value']),     // msg
                 $content,                       // rule_content
                 'tag:session,600,seconds;',     // tag
                 $sid,                           // sid
@@ -574,20 +552,17 @@ abstract class NidsExport
     {
         // TODO in hindsight, an url should not be excluded given a host or domain name.
         //$hostpart = parse_url($attribute['value'], PHP_URL_HOST);
-        //$overruled = $this->checkNames($hostpart);
-        $overruled = $this->checkWhitelist($attribute['value']);
         $attribute['value'] = NidsExport::replaceIllegalChars($attribute['value']);  // substitute chars not allowed in rule
         $content = 'flow:to_server,established; content:"' . $attribute['value'] . '"; nocase; http_uri;';
         $this->rules[] = sprintf(
             $ruleFormat,
-                ($overruled) ? '#OVERRULED BY WHITELIST# ' : '',
                 'tcp',                          // proto
                 '$HOME_NET',                    // src_ip
                 'any',                          // src_port
                 '->',                           // direction
                 '$EXTERNAL_NET',                // dst_ip
                 '$HTTP_PORTS',                  // dst_port
-                'Outgoing HTTP URL: ' . $attribute['value'],        // msg
+                'Outgoing HTTP URL: ' . self::escapeMsgArg($attribute['value']),        // msg
                 $content,                       // rule_content
                 'tag:session,600,seconds;',     // tag
                 $sid,                           // sid
@@ -597,19 +572,17 @@ abstract class NidsExport
 
     protected function userAgentRule($ruleFormat, $attribute, &$sid)
     {
-        $overruled = $this->checkWhitelist($attribute['value']);
         $attribute['value'] = NidsExport::replaceIllegalChars($attribute['value']);  // substitute chars not allowed in rule
         $content = 'flow:to_server,established; content:"' . $attribute['value'] . '"; http_header;';
         $this->rules[] = sprintf(
             $ruleFormat,
-                ($overruled) ? '#OVERRULED BY WHITELIST# ' : '',
                 'tcp',                      // proto
                 '$HOME_NET',                    // src_ip
                 'any',                          // src_port
                 '->',                           // direction
                 '$EXTERNAL_NET',                // dst_ip
                 '$HTTP_PORTS',                  // dst_port
-                'Outgoing User-Agent: ' . $attribute['value'],      // msg
+                'Outgoing User-Agent: ' . self::escapeMsgArg($attribute['value']),      // msg
                 $content,                       // rule_content
                 'tag:session,600,seconds;',     // tag
                 $sid,                           // sid
@@ -726,33 +699,17 @@ abstract class NidsExport
         return $rawName;
     }
 
-    /**
-     * Converts a DNS name to a MS DNS log format.
-     * Practical usage is to use these strings to search in logfiles
-     *   example: foobar.com becomes (6)foobar(3)com(0)
-     * @param string $name dns name to be converted
-     * @return string raw snort compatible format of the dns name
-     */
-    protected static function dnsNameToMSDNSLogFormat($name)
+    // Text for msg: control characters become _, then \ " and ; are backslash escaped
+    protected static function escapeMsgArg($value)
     {
-        $rawName = "";
-        // in MS DNS log format we can't use (0) to distinguish between hostname and domain (including subdomains)
-        // explode using the dot
-        $explodedNames = explode('.', $name);
-        // for each part
-        foreach ($explodedNames as $explodedName) {
-            // count the length of the part, and add |length| before
-            $length = strlen($explodedName);
-            if ($length > 255) {
-                CakeLog::notice('WARNING: DNS name is too long for RFC: '.$name);
-            }
-            $hexLength = dechex($length);
-            $rawName .= '(' . $hexLength . ')' . $explodedName;
-        }
-        // put all together
-        $rawName .= '(0)';
-        // and append (0) to terminate the name
-        return $rawName;
+        $value = preg_replace('/[\x00-\x1F\x7F]/', '_', (string)$value);
+        return strtr($value, array('\\' => '\\\\', '"' => '\\"', ';' => '\\;'));
+    }
+
+    // Same for text embedded in the sprintf format itself, where % has to be doubled
+    protected static function escapeMsgText($value)
+    {
+        return str_replace('%', '%%', self::escapeMsgArg($value));
     }
 
     /**
@@ -770,17 +727,11 @@ abstract class NidsExport
             '\\' => '|5c|',
             '0x' => '|30 78|'
         );
-        return strtr($value, $replace_pairs);
-    }
-
-    /**
-     * @deprecated
-     * @param $value
-     * @return false
-     */
-    protected function checkWhitelist($value)
-    {
-        return false;
+        $value = strtr($value, $replace_pairs);
+        // control characters last, so the |hh| they produce is not escaped again
+        return preg_replace_callback('/[\x00-\x1F\x7F]/', function ($m) {
+            return '|' . sprintf('%02x', ord($m[0])) . '|';
+        }, $value);
     }
 
     protected static function getProtocolPort($protocol, $customPort)

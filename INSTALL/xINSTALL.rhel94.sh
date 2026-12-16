@@ -1,5 +1,5 @@
 #!/bin/bash
-# MISP 2.5 installation for Ubuntu RHEL 9.4
+# MISP 3.0 installation for RHEL 9.4
 # This guide is meant to be a simply installation of MISP on a pristine RHEL 9.4 server.
 # Keep in mind that whilst this installs the software along with all of its dependencies, it's up to you to properly secure it.
 
@@ -11,6 +11,10 @@
 
 # This installation script assumes that you are installing as root, or a user with sudo access.
 
+if [ "${EUID:-$(id -u)}" -ne 0 ]; then
+    exec sudo -E bash "$0" "$@"
+fi
+
 random_string() {
     cat /dev/urandom | tr -dc 'a-zA-Z0-9' | fold -w 32 | head -n 1
 }
@@ -19,7 +23,9 @@ random_string() {
 ## required settings - please change all of these, failing to do so will result in a non-working installation or a highly insecure installation
 PASSWORD="$(random_string)"
 MISP_DOMAIN='misp.local'
+MISP_BASEURL="https://${MISP_DOMAIN}"
 PATH_TO_SSL_CERT=''
+PATH_TO_SSL_KEY=''
 INSTALL_SSDEEP='n' # y/n, if you want to install ssdeep, set to 'y', however, this will require the installation of make
 
 ## optional settings
@@ -43,6 +49,7 @@ SUPERVISOR_PASSWORD="$(random_string)"
 upload_max_filesize="50M"
 post_max_size="50M"
 max_execution_time="300"
+max_input_time="300"
 memory_limit="2048M"
 
 ## GPG
@@ -63,7 +70,15 @@ PHP_INI=/etc/php.ini
 # Some helper functions shamelessly copied from @da667's automisp install script.
 
 logfile=/var/log/misp_install.log
-mkfifo ${logfile}.pipe
+# Everything this script prints and every setting it writes ends up in here -
+# the generated admin password, the database passwords, the GPG passphrase and
+# the supervisor password among them - so the log gets the same treatment as
+# /root/misp_settings.txt: root only, from the moment it exists. The file is
+# removed first so the mode is never applied through a symlink left in /var/log,
+# and the FIFO is created restricted too, since it carries the same stream.
+rm -f "$logfile"
+install -m 0600 /dev/null "$logfile"
+mkfifo -m 0600 ${logfile}.pipe
 tee < ${logfile}.pipe $logfile &
 exec &> ${logfile}.pipe
 rm ${logfile}.pipe
@@ -136,12 +151,15 @@ echo -e "${BLUE}██╔████╔██║${NC}██║█████�
 echo -e "${BLUE}██║╚██╔╝██║${NC}██║╚════██║██╔═══╝ "
 echo -e "${BLUE}██║ ╚═╝ ██║${NC}██║███████║██║     "
 echo -e "${BLUE}╚═╝     ╚═╝${NC}╚═╝╚══════╝╚═╝     "
-echo -e "v2.5 Setup on RHEL 9.4 (until you move to a sane distro)"
+echo -e "v3.0 Setup on RHEL 9.4 (until you move to a sane distro)"
 
 os_version_check
 
 save_settings() {
-    echo "[$(date)] MISP installation
+    settings_file=/root/misp_settings.txt
+
+    cat > "${settings_file}" <<SETTINGS_EOF
+[$(date)] MISP installation
 
 [MISP admin user]
 - Admin Username: admin@admin.test
@@ -163,9 +181,10 @@ save_settings() {
 - GPG Passphrase: ${GPG_PASSPHRASE}
 - SUPERVISOR_USER: ${SUPERVISOR_USER}
 - SUPERVISOR_PASSWORD: ${SUPERVISOR_PASSWORD}
-" | tee /var/log/misp_settings.txt  &>> $logfile
+SETTINGS_EOF
 
-    print_notification "Settings saved to /var/log/misp_settings.txt"
+    chmod 600 "${settings_file}"
+    print_notification "Sensitive settings saved to ${settings_file} (mode 600, root only)"
 }
 
 print_status "Updating base system..."
@@ -193,8 +212,8 @@ sudo systemctl start mariadb.service &>> $logfile
 error_check "Launching MariaDB"
 
 print_status "Installing PHP and the list of required extensions..."
-dnf module install php:8.2 -y &>> $logfile
-declare -a packages=( redis php php-devel php-pear php-mysqlnd php-devel php-zip php-gd php-intl php-bcmath php-pecl-apcu);
+dnf module install php:8.3 -y &>> $logfile
+declare -a packages=( redis php php-devel php-pear php-mysqlnd php-mbstring php-xml php-zip php-gd php-intl php-bcmath php-pecl-apcu);
 install_packages ${packages[@]}
 
 print_status "Opening port 80 and 443 in the firewall..."
@@ -224,12 +243,13 @@ error_check "Starting of the redis service"
 print_status "Installing composer..."
 
 ## make pip and composer happy
-sudo mkdir /var/www/.cache/  &>> $logfile
+sudo mkdir -p /var/www/.cache/  &>> $logfile
 sudo chown -R ${APACHE_USER}:${APACHE_USER} /var/www/.cache/  &>> $logfile
 
 curl -sS https://getcomposer.org/installer -o /tmp/composer-setup.php &>> $logfile
-COMPOSER_HASH=`curl -sS https://composer.github.io/installer.sig`
-php -r "if (hash_file('SHA384', '/tmp/composer-setup.php') === '$COMPOSER_HASH') { echo 'Installer verified'; } else { echo 'Installer corrupt'; unlink('composer-setup.php'); } echo PHP_EOL;"  &>> $logfile
+COMPOSER_HASH=$(curl -sS https://composer.github.io/installer.sig)
+php -r "if (hash_file('SHA384', '/tmp/composer-setup.php') === '${COMPOSER_HASH}') { exit(0); } unlink('/tmp/composer-setup.php'); exit(1);" &>> $logfile
+error_check "Composer installer verification"
 sudo php /tmp/composer-setup.php --install-dir=/usr/bin --filename=composer  &>> $logfile
 error_check "Composer installation"
 
@@ -250,28 +270,40 @@ done
 sudo sed -i "s/^\(session.sid_length\).*/\1 = 32/" $PHP_INI  &>> $logfile
 sudo sed -i "s/^\(session.use_strict_mode\).*/\1 = 1/" $PHP_INI  &>> $logfile
 sudo sed -i "s/^\(session.save_handler\).*/\1 = redis/" $PHP_INI  &>> $logfile
-sudo sed -i "/session.save_handler/a session.save_path = 'tcp:\/\/localhost:6379'/" $PHP_INI  &>> $logfile
+if grep -q "^session.save_path =" "$PHP_INI"; then
+    sudo sed -i "s|^session.save_path =.*|session.save_path = 'tcp://localhost:6379'|" "$PHP_INI"
+else
+    sudo sed -i "/session.save_handler/a session.save_path = 'tcp:\/\/localhost:6379'" "$PHP_INI"
+fi
 
-MYCNF="/etc/my.cnf.d/mariadb-server.cnf "
+MYCNF="/etc/my.cnf.d/z-misp.cnf"
 # We go for an innodb buffer pool size of 50% of the available memory
 
 # Check for cgroup memory limits, don't rely on /proc/meminfo in an LXC container with unbound memory limits
 # Thanks to Sascha Rommelfangen (@rommelfs) for the hint
 CGROUPMEMORYHIGHPATH="/sys/fs/cgroup/memory.high"
-if [ -f $CGROUPMEMORYHIGHPATH ] && [[ "cat ${CGROUPMEMORYHIGHPATH}" == "max" ]]; then
-    INNODBBUFFERPOOLSIZE='2048M'
+if [ -f "$CGROUPMEMORYHIGHPATH" ]; then
+    CGROUPMEMORYHIGH="$(cat "$CGROUPMEMORYHIGHPATH")"
+    if [ "$CGROUPMEMORYHIGH" = "max" ]; then
+        INNODBBUFFERPOOLSIZE='2048M'
+    else
+        INNODBBUFFERPOOLSIZE="$((CGROUPMEMORYHIGH / 1024 / 1024 / 2))M"
+    fi
 else
-    INNODBBUFFERPOOLSIZE=$(grep MemTotal /proc/meminfo | awk '{print int($2 / 2048)}')'M'
+    INNODBBUFFERPOOLSIZE="$(grep MemTotal /proc/meminfo | awk '{print int($2 / 2048)}')M"
 fi
 
-sudo sed -i "/\[mariadb\]/a innodb_buffer_pool_size = ${INNODBBUFFERPOOLSIZE}" $MYCNF
-sudo sed -i '/\[mariadb\]/a innodb_io_capacity = 1000' $MYCNF
-sudo sed -i '/\[mariadb\]/a innodb_read_io_threads = 16' $MYCNF
+cat <<MARIADB_EOF | sudo tee "$MYCNF" > /dev/null
+[mariadb]
+innodb_buffer_pool_size = ${INNODBBUFFERPOOLSIZE}
+innodb_io_capacity = 1000
+innodb_read_io_threads = 16
+MARIADB_EOF
 
 sudo service httpd restart &>> $logfile
 error_check "Apache restart"
-sudo service mariadb restart &>> $logfile
-error_check "MySQL restart"
+sudo systemctl restart mariadb &>> $logfile
+error_check "MariaDB restart"
 sudo service php-fpm restart &>> $logfile
 error_check "PHP FPM restart"
 
@@ -283,19 +315,16 @@ print_status "Installing PECL extensions..."
 sudo pecl channel-update pecl.php.net &>> $logfile
 sudo pecl install brotli &>> $logfile
 error_check_soft "PECL brotli extension installation"
-sudo echo "extension=brotli.so" >> $PHP_INI
-sudo pecl install simdjson &>> $logfile
-error_check_soft "PECL simdjson extension installation"
-sudo echo "extension=simdjson.so" >> $PHP_INI
+echo "extension=brotli.so" | sudo tee /etc/php.d/40-brotli.ini > /dev/null
 sudo pecl install zstd &>> $logfile
 error_check_soft "PECL zstd extension installation"
-sudo echo "extension=zstd.so" >> $PHP_INI
+echo "extension=zstd.so" | sudo tee /etc/php.d/40-zstd.ini > /dev/null
 yes 'no' | sudo pecl install redis &>> $logfile
 error_check_soft "PECL redis extension installation"
-sudo echo "extension=redis.so" >> $PHP_INI
+echo "extension=redis.so" | sudo tee /etc/php.d/40-redis.ini > /dev/null
 sudo pecl install gnupg &>> $logfile
 error_check_soft "PECL gnupg extension installation"
-sudo echo "extension=gnupg.so" >> $PHP_INI
+echo "extension=gnupg.so" | sudo tee /etc/php.d/40-gnupg.ini > /dev/null
 
 if [ $INSTALL_SSDEEP == "y" ]; then
     sudo dnf install make -y &>> $logfile
@@ -304,22 +333,38 @@ if [ $INSTALL_SSDEEP == "y" ]; then
     error_check "Jakub Onderka's PHP8 SSDEEP extension cloning"
     cd /tmp/pecl-text-ssdeep && phpize && ./configure && make && make install
     error_check_soft "Jakub Onderka's PHP8 SSDEEP extension compilation and installation"
+    if [ -f "$(php -r 'echo ini_get("extension_dir");')/ssdeep.so" ]; then
+        echo "extension=ssdeep.so" | sudo tee /etc/php.d/40-ssdeep.ini > /dev/null
+    fi
 fi
 
 sudo service httpd restart &>> $logfile
 error_check "Apache restart"
 
 print_status "Cloning MISP"
-sudo git clone https://github.com/MISP/MISP.git ${MISP_PATH}  &>> $logfile
-error_check "MISP cloning"
+if [ -d "${MISP_PATH}" ]; then
+    if [ -d "${MISP_PATH}/.git" ]; then
+        pushd "${MISP_PATH}" &>> $logfile && git pull &>> $logfile || exit 1
+        error_check "MISP updating"
+        popd &>> $logfile || exit 1
+    else
+        print_error "Directory exists, aborting, please use an non existing repository"
+        exit 1
+    fi
+else
+    sudo git clone -b 3.0 https://github.com/MISP/MISP.git ${MISP_PATH}  &>> $logfile
+    error_check "MISP cloning"
+fi
 cd ${MISP_PATH}
-git fetch origin 2.5 &>> $logfile
-error_check "Fetching 2.5 branch"
-git checkout 2.5 &>> $logfile
-error_check "Checking out 2.5 branch"
+git fetch origin 3.0 &>> $logfile
+error_check "Fetching 3.0 branch"
+git checkout 3.0 &>> $logfile
+error_check "Checking out 3.0 branch"
 
 print_status "Cloning MISP submodules..."
-sudo git config --global --add safe.directory ${MISP_PATH}  &>> $logfile
+if ! sudo git config --global --get-all safe.directory 2>/dev/null | grep -Fxq "${MISP_PATH}"; then
+    sudo git config --global --add safe.directory "${MISP_PATH}" &>> $logfile
+fi
 sudo git -C ${MISP_PATH} submodule update --init --recursive &>> $logfile
 error_check "MISP submodules cloning"
 sudo git -C ${MISP_PATH} submodule foreach --recursive git config core.filemode false &>> $logfile
@@ -360,6 +405,11 @@ if [ ! -z "${DBUSER_MISP}" ]; then
 fi
 
 DBPASSWORD_MISP_STRING=''
+if [ -f "Config/database.php" ]; then
+    print_status "Using existing misp password for database"
+    DBPASSWORD_MISP=$(cd Config && php -r 'include "database.php"; $a = new DATABASE_CONFIG(); echo $a->default["password"];')
+    error_check "Existing user password"
+fi
 if [ ! -z "${DBPASSWORD_MISP}" ]; then
     DBPASSWORD_MISP_STRING='-p'"${DBPASSWORD_MISP}"
 fi
@@ -376,13 +426,21 @@ fi
 DBCONN_ADMIN_STRING="${DBPORT_STRING} ${DBHOST_STRING} ${DBUSER_ADMIN_STRING} ${DBPASSWORD_ADMIN_STRING}"
 DBCONN_MISP_STRING="${DBPORT_STRING} ${DBHOST_STRING} ${DBUSER_MISP_STRING} ${DBPASSWORD_MISP_STRING}"
 
-sudo mysql $DBCONN_ADMIN_STRING -e "CREATE DATABASE ${DBNAME};"  &>> $logfile
-sudo mysql $DBCONN_ADMIN_STRING -e "CREATE USER '${DBUSER_MISP}'@'localhost' IDENTIFIED BY '${DBPASSWORD_MISP}';"  &>> $logfile
+sudo mysql $DBCONN_ADMIN_STRING -e "CREATE DATABASE IF NOT EXISTS ${DBNAME};"  &>> $logfile
+sudo mysql $DBCONN_ADMIN_STRING -e "CREATE USER IF NOT EXISTS '${DBUSER_MISP}'@'localhost' IDENTIFIED BY '${DBPASSWORD_MISP}';"  &>> $logfile
 sudo mysql $DBCONN_ADMIN_STRING -e "GRANT USAGE ON *.* to '${DBUSER_MISP}'@'localhost';"  &>> $logfile
 sudo mysql $DBCONN_ADMIN_STRING -e "GRANT ALL PRIVILEGES on ${DBNAME}.* to '${DBUSER_MISP}'@'localhost';"  &>> $logfile
 sudo mysql $DBCONN_ADMIN_STRING -e "FLUSH PRIVILEGES;"  &>> $logfile
-mysql $DBCONN_MISP_STRING $DBNAME < "${MISP_PATH}/INSTALL/MYSQL.sql"  &>> $logfile
-error_check "MISP database schema import"
+if [ "$(sudo mysql $DBCONN_ADMIN_STRING -Nse "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = '${DBNAME}';")" -eq 0 ]; then
+    mysql $DBCONN_MISP_STRING $DBNAME < "${MISP_PATH}/INSTALL/MARIADB.sql"  &>> $logfile
+    error_check "MISP database schema import"
+fi
+
+# get the current gpg passphrase if already set before the config files are overriden
+if gpg_existing_pass=$(sudo -u ${APACHE_USER} ${MISP_PATH}/app/Console/cake Admin getSetting "GnuPG.password" 2>/dev/null | grep value | cut -d'"' -f 4) && [ -n "$gpg_existing_pass" ]; then
+    print_notification "Reusing existing PGP passphrase"
+    GPG_PASSPHRASE="$gpg_existing_pass"
+fi
 
 print_status "Moving and configuring MISP php config files.."
 
@@ -404,12 +462,10 @@ print_status "Setting SELinux context for MISP..."
 sudo chcon -t httpd_sys_rw_content_t $MISP_PATH/app/files  &>> $logfile
 sudo chcon -t httpd_sys_rw_content_t $MISP_PATH/app/files/terms  &>> $logfile
 sudo chcon -t httpd_sys_rw_content_t $MISP_PATH/app/files/scripts/tmp  &>> $logfile
-sudo chcon -t httpd_sys_rw_content_t $MISP_PATH/app/Plugin/CakeResque/tmp  &>> $logfile
 sudo chcon -t httpd_sys_script_exec_t $MISP_PATH/app/Console/cake  &>> $logfile
-sudo sh -c "chcon -t httpd_sys_script_exec_t $MISP_PATH/app/Console/worker/*.sh"  &>> $logfile
 sudo sh -c "chcon -t httpd_sys_script_exec_t $MISP_PATH/app/files/scripts/*.py"  &>> $logfile
 sudo sh -c "chcon -t httpd_sys_script_exec_t $MISP_PATH/app/files/scripts/*/*.py"  &>> $logfile
-[[ -e ${PATH_TO_MISP}/app/files/scripts/lief/build/api/python/lief.so ]] && sudo chcon -t httpd_sys_script_exec_t $MISP_PATH/app/files/scripts/lief/build/api/python/lief.so  &>> $logfile
+[[ -e ${MISP_PATH}/app/files/scripts/lief/build/api/python/lief.so ]] && sudo chcon -t httpd_sys_script_exec_t $MISP_PATH/app/files/scripts/lief/build/api/python/lief.so  &>> $logfile
 sudo chcon -t httpd_sys_script_exec_t $MISP_PATH/app/Vendor/pear/crypt_gpg/scripts/crypt-gpg-pinentry  &>> $logfile
 sudo sh -c "chcon -R -t bin_t $MISP_PATH/venv/bin/*"  &>> $logfile
 sudo find $MISP_PATH/venv -type f -name "*.so*" -or -name "*.so.*" | xargs sudo chcon -t lib_t  &>> $logfile
@@ -424,15 +480,22 @@ sudo chcon -R -t httpd_sys_rw_content_t $MISP_PATH/app/files/scripts/mispzmq  &>
 print_ok "SELinux context setting"
 
 # Generate ssl certificate
-if [ -z "${PATH_TO_SSL_CERT}" ]; then
+SSL_CERT_PATH='/etc/ssl/private/misp.local.crt'
+SSL_KEY_PATH='/etc/ssl/private/misp.local.key'
+
+if [ -n "${PATH_TO_SSL_CERT}" ] && [ -n "${PATH_TO_SSL_KEY}" ]; then
+    SSL_CERT_PATH="${PATH_TO_SSL_CERT}"
+    SSL_KEY_PATH="${PATH_TO_SSL_KEY}"
+    print_status "Using provided SSL certificate."
+    [ -r "${SSL_CERT_PATH}" ] || { print_error "SSL certificate not readable: ${SSL_CERT_PATH}"; exit 1; }
+    [ -r "${SSL_KEY_PATH}" ] || { print_error "SSL key not readable: ${SSL_KEY_PATH}"; exit 1; }
+else
     print_notification "Generating self-signed SSL certificate."
     mkdir -p /etc/ssl/private
     sudo openssl req -newkey rsa:4096 -days 365 -nodes -x509 \
     -subj "/C=${OPENSSL_C}/ST=${OPENSSL_ST}/L=${OPENSSL_L}/O=${OPENSSL_O}/OU=${OPENSSL_OU}/CN=${OPENSSL_CN}/emailAddress=${OPENSSL_EMAILADDRESS}" \
-    -keyout /etc/ssl/private/misp.local.key -out /etc/ssl/private/misp.local.crt &>> $logfile
+    -keyout "${SSL_KEY_PATH}" -out "${SSL_CERT_PATH}" &>> $logfile
     error_check "Self-signed SSL certificate generation"
-else
-    print_status "Using provided SSL certificate."
 fi
 
 # Generate misp-ssl.conf
@@ -442,7 +505,7 @@ print_status "Creating Apache configuration file for MISP..."
           ServerAdmin admin@$MISP_DOMAIN
           ServerName $MISP_DOMAIN
 
-          Redirect permanent / https://$MISP_DOMAIN
+          Redirect permanent / https://$MISP_DOMAIN/
 
           LogLevel warn
           ErrorLog /var/log/httpd/misp.local_error.log
@@ -464,8 +527,8 @@ print_status "Creating Apache configuration file for MISP..."
           </Directory>
 
           SSLEngine On
-          SSLCertificateFile /etc/ssl/private/misp.local.crt
-          SSLCertificateKeyFile /etc/ssl/private/misp.local.key
+          SSLCertificateFile ${SSL_CERT_PATH}
+          SSLCertificateKeyFile ${SSL_KEY_PATH}
 
           LogLevel warn
           ErrorLog /var/log/httpd/misp.local_error.log
@@ -483,10 +546,11 @@ print_status "Running MISP updates"
 
 sudo -u ${APACHE_USER} ${MISP_PATH}/app/Console/cake Admin setSetting "MISP.osuser" ${APACHE_USER} &>> $logfile
 sudo -u ${APACHE_USER} ${MISP_PATH}/app/Console/cake Admin runUpdates &>> $logfile
-sudo -u ${APACHE_USER} ${MISP_PATH}/app/Console/cake User init | sudo tee /tmp/misp_user_key.txt  &>> $logfile
+MISP_USER_KEY_FILE="$(mktemp)"
+sudo -u ${APACHE_USER} ${MISP_PATH}/app/Console/cake User init > "${MISP_USER_KEY_FILE}"
+MISP_USER_KEY="$(tr -d '\n' < "${MISP_USER_KEY_FILE}")"
+rm -f "${MISP_USER_KEY_FILE}"
 sudo -u ${APACHE_USER} ${MISP_PATH}/app/Console/cake User change_pw 'admin@admin.test' ${PASSWORD} &>> $logfile
-MISP_USER_KEY=`cat /tmp/misp_user_key.txt`
-rm -f /tmp/misp_user_key.txt
 
 print_ok "MISP updated."
 
@@ -494,8 +558,14 @@ print_status "Generating PGP key"
 # The email address should match the one set in the config.php
 # set in the configuration menu in the administration menu configuration file
 
-sudo -u ${APACHE_USER} gpg --homedir $MISP_PATH/.gnupg --quick-generate-key --batch --passphrase $GPG_PASSPHRASE ${GPG_EMAIL_ADDRESS} ed25519 sign never  &>> $logfile
+if ! sudo -u ${APACHE_USER} gpg --homedir $MISP_PATH/.gnupg --list-key "${GPG_EMAIL_ADDRESS}" &>/dev/null; then
+    sudo -u ${APACHE_USER} gpg --homedir $MISP_PATH/.gnupg --quick-generate-key --batch --passphrase "$GPG_PASSPHRASE" "${GPG_EMAIL_ADDRESS}" ed25519 sign never  &>> $logfile
+fi
 error_check "PGP key generation"
+GPG_TTY=$(tty)
+export GPG_TTY
+echo misp | sudo --preserve-env=GPG_TTY -u ${APACHE_USER} gpg --homedir $MISP_PATH/.gnupg -o /dev/null --batch --passphrase "$GPG_PASSPHRASE" --local-user "${GPG_EMAIL_ADDRESS}" --pinentry-mode loopback -as -
+error_check "PGP key passphrase"
 # Export the public key to the webroot
 sudo -u ${APACHE_USER} gpg --homedir $MISP_PATH/.gnupg --export --armor ${GPG_EMAIL_ADDRESS} | sudo -u ${APACHE_USER} tee $MISP_PATH/app/webroot/gpg.asc  &>> $logfile
 error_check "PGP key export"
@@ -508,14 +578,17 @@ chown -R ${APACHE_USER}:${APACHE_USER} ${MISP_PATH}/venv
 
 print_status "Setting up background workers"
 
-sudo echo "
+if ! sudo grep -q '^\[inet_http_server\]' /etc/supervisord.d/supervisord.ini; then
+    sudo tee -a /etc/supervisord.d/supervisord.ini > /dev/null <<SUPERVISOR_EOF
 [inet_http_server]
 port=127.0.0.1:9001
 username=$SUPERVISOR_USER
-password=$SUPERVISOR_PASSWORD" | sudo tee -a /etc/supervisord.d/supervisord.ini  &>> $logfile
+password=$SUPERVISOR_PASSWORD
+SUPERVISOR_EOF
+fi
 
 sudo echo "[group:misp-workers]
-programs=default,email,cache,prio,update
+programs=default,email,cache,prio,update,scheduler
 
 [program:default]
 directory=$MISP_PATH
@@ -579,10 +652,19 @@ autorestart=true
 redirect_stderr=false
 stderr_logfile=$MISP_PATH/app/tmp/logs/misp-workers-errors.log
 stdout_logfile=$MISP_PATH/app/tmp/logs/misp-workers.log
-user=$APACHE_USER"  | sudo tee -a /etc/supervisord.d/misp-workers.ini  &>> $logfile
+user=$APACHE_USER
 
-sudo systemctl restart supervisord  &>> $logfile
-error_check "Background workers setup"
+[program:scheduler]
+directory=$MISP_PATH
+command=$MISP_PATH/app/Console/cake scheduler_worker
+process_name=%(program_name)s_%(process_num)02d
+numprocs=1
+autostart=true
+autorestart=true
+redirect_stderr=false
+stderr_logfile=$MISP_PATH/app/tmp/logs/misp-workers-errors.log
+stdout_logfile=$MISP_PATH/app/tmp/logs/misp-workers.log
+user=$APACHE_USER"  | sudo tee /etc/supervisord.d/misp-workers.ini  &>> $logfile
 
 # Set settings
   # The default install is Python >=3.6 in a virtualenv, setting accordingly
@@ -597,8 +679,8 @@ error_check "Background workers setup"
   sudo -u ${APACHE_USER} ${MISP_PATH}/app/Console/cake Admin setSetting "MISP.tmpdir" "${MISP_PATH}/app/tmp" &>> $logfile
 
   # Change base url, either with this CLI command or in the UI
-  [[ ! -z ${MISP_DOMAIN} ]] && sudo -u ${APACHE_USER} ${MISP_PATH}/app/Console/cake Baseurl $MISP_DOMAIN &>> $logfile
-  [[ ! -z ${MISP_DOMAIN} ]] && sudo -u ${APACHE_USER} ${MISP_PATH}/app/Console/cake Admin setSetting "MISP.external_baseurl" ${MISP_BASEURL} &>> $logfile
+  [[ -n ${MISP_DOMAIN} ]] && sudo -u ${APACHE_USER} ${MISP_PATH}/app/Console/cake Admin setSetting "MISP.baseurl" "${MISP_BASEURL}" &>> $logfile
+  [[ -n ${MISP_DOMAIN} ]] && sudo -u ${APACHE_USER} ${MISP_PATH}/app/Console/cake Admin setSetting "MISP.external_baseurl" "${MISP_BASEURL}" &>> $logfile
 
   # Enable GnuPG
   sudo -u ${APACHE_USER} ${MISP_PATH}/app/Console/cake Admin setSetting "GnuPG.email" "${GPG_EMAIL_ADDRESS}" &>> $logfile
@@ -620,7 +702,6 @@ error_check "Background workers setup"
   sudo -u ${APACHE_USER} ${MISP_PATH}/app/Console/cake Admin setSetting "MISP.log_new_audit" 1 &>> $logfile
 
   # Configure background workers
-  sudo -u ${APACHE_USER} ${MISP_PATH}/app/Console/cake Admin setSetting "SimpleBackgroundJobs.enabled" 1 &>> $logfile
   sudo -u ${APACHE_USER} ${MISP_PATH}/app/Console/cake Admin setSetting "SimpleBackgroundJobs.redis_host" '127.0.0.1' &>> $logfile
   sudo -u ${APACHE_USER} ${MISP_PATH}/app/Console/cake Admin setSetting "SimpleBackgroundJobs.redis_port" 6379 &>> $logfile
   sudo -u ${APACHE_USER} ${MISP_PATH}/app/Console/cake Admin setSetting "SimpleBackgroundJobs.redis_database" 13 &>> $logfile
@@ -665,7 +746,7 @@ error_check "Background workers setup"
   sudo -u ${APACHE_USER} ${MISP_PATH}/app/Console/cake Admin setSetting "MISP.redis_host" "127.0.0.1" &>> $logfile
   sudo -u ${APACHE_USER} ${MISP_PATH}/app/Console/cake Admin setSetting "MISP.redis_port" 6379 &>> $logfile
   sudo -u ${APACHE_USER} ${MISP_PATH}/app/Console/cake Admin setSetting "MISP.redis_database" 13 &>> $logfile
-  sudo -u ${APACHE_USER} ${MISP_PATH}/app/Console/cake Admin setSetting "MISP.redis_password" "" &>> $logfileMusk operation is being led by senior officials from Ron DeSantis’ embarrassing 2024 effort.
+  sudo -u ${APACHE_USER} ${MISP_PATH}/app/Console/cake Admin setSetting "MISP.redis_password" "" &>> $logfile
   sudo -u ${APACHE_USER} ${MISP_PATH}/app/Console/cake Admin setSetting "MISP.redis_serializer" "JSON" &>> $logfile
 
   # Force defaults to make MISP Server Settings less YELLOW
@@ -703,16 +784,14 @@ error_check "Background workers setup"
   sudo -u ${APACHE_USER} ${MISP_PATH}/app/Console/cake Admin setSetting "Security.auth_enforced" false &>> $logfile
   sudo -u ${APACHE_USER} ${MISP_PATH}/app/Console/cake Admin setSetting "Security.log_each_individual_auth_fail" false &>> $logfile
   sudo -u ${APACHE_USER} ${MISP_PATH}/app/Console/cake Admin setSetting "Security.rest_client_baseurl" "" &>> $logfile
-  sudo -u ${APACHE_USER} ${MISP_PATH}/app/Console/cake Admin setSetting "Security.advanced_authkeys" true &>> $logfile
   sudo -u ${APACHE_USER} ${MISP_PATH}/app/Console/cake Admin setSetting "Security.password_policy_length" 12 &>> $logfile
   sudo -u ${APACHE_USER} ${MISP_PATH}/app/Console/cake Admin setSetting "Security.password_policy_complexity" '/^((?=.*\d)|(?=.*\W+))(?![\n])(?=.*[A-Z])(?=.*[a-z]).*$|.{16,}/' &>> $logfile
   sudo -u ${APACHE_USER} ${MISP_PATH}/app/Console/cake Admin setSetting "Security.self_registration_message" "If you would like to send us a registration request, please fill out the form below. Make sure you fill out as much information as possible in order to ease the task of the administrators." &>> $logfile
 
   # Appease the security audit, #hardening
-  sudo -u ${APACHE_USER} ${MISP_PATH}/app/Console/cake Admin setSetting "Security.disable_browser_cache" true &>> $logfile
+  sudo -u ${APACHE_USER} ${MISP_PATH}/app/Console/cake Admin setSetting "Security.disable_browser_cache" false &>> $logfile
   sudo -u ${APACHE_USER} ${MISP_PATH}/app/Console/cake Admin setSetting "Security.check_sec_fetch_site_header" true &>> $logfile
   sudo -u ${APACHE_USER} ${MISP_PATH}/app/Console/cake Admin setSetting "Security.csp_enforce" true &>> $logfile
-  sudo -u ${APACHE_USER} ${MISP_PATH}/app/Console/cake Admin setSetting "Security.advanced_authkeys" true &>> $logfile
   sudo -u ${APACHE_USER} ${MISP_PATH}/app/Console/cake Admin setSetting "Security.do_not_log_authkeys" true &>> $logfile
 
   # Appease the security audit, #loggin
@@ -720,21 +799,12 @@ error_check "Background workers setup"
 
 print_ok "Settings configured."
 
+sudo systemctl restart supervisord  &>> $logfile
+error_check "Background workers setup"
+
 print_status "Ingesting JSON structures"
 sudo -u ${APACHE_USER} ${MISP_PATH}/app/Console/cake Admin updateJSON &>> $logfile
 error_check "JSON structures ingestion"
-
-  # Enable modules, settings, and default of SSL in Apache
-  sudo a2dismod status &>> $logfile
-  sudo a2enmod ssl &>> $logfile
-  sudo a2enmod rewrite &>> $logfile
-  sudo a2enmod headers &>> $logfile
-  sudo a2dissite 000-default &>> $logfile
-  sudo a2ensite default-ssl &>> $logfile
-
-  # activate new vhost
-  sudo a2dissite default-ssl &>> $logfile
-  sudo a2ensite misp-ssl &>> $logfile
 
   # Restart apache
   sudo systemctl restart httpd &>> $logfile

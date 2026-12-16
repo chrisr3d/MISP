@@ -2,9 +2,13 @@
 App::uses('AppModel', 'Model');
 App::uses('CakeEmail', 'Network/Email');
 App::uses('AttachmentTool', 'Tools');
+App::uses('DistributionLevel', 'Tools');
 App::uses('TmpFileTool', 'Tools');
+App::uses('LegacyStixIngest', 'Tools');
 App::uses('SendEmailTemplate', 'Tools');
 App::uses('ProcessTool', 'Tools');
+App::uses('ValueConditionRewriter', 'Tools');
+App::uses('ValueFacetTool', 'Tools');
 
 /**
  * @property User $User
@@ -35,6 +39,22 @@ class Event extends AppModel
     const NO_PUSH_DISTRIBUTION = 'distribution',
         NO_PUSH_SERVER_RULES = 'push_rules';
 
+    // Correlations read each way per event for the index's correlation count
+    const INDEX_CORRELATION_LIMIT = 1000;
+
+    // Objects read per event for the index's object count
+    const INDEX_OBJECT_LIMIT = 1000;
+
+    const EXTENDED_EVENT_TAXONOMY = 'extended-event',
+        EXTENDED_EVENT_DEFAULT_TAG = 'extended-event:extended-analysis="automatic-expansion"';
+
+    // Extensions offered as the target of an enrichment import
+    const EXTENSION_CANDIDATES_LISTED = 10;
+
+    const REST_SEARCH_ORDER_FIELDS = [
+        'Event' => ['id', 'info', 'analysis', 'threat_level_id', 'distribution', 'timestamp', 'publish_timestamp'],
+    ];
+
     public $actsAs = array(
         'AuditLog',
         'SysLogLogable.SysLogLogable' => array(
@@ -56,7 +76,6 @@ class Event extends AppModel
     public $fieldDescriptions = array(
         'threat_level_id' => array('desc' => 'Risk levels: *low* means mass-malware, *medium* means APT malware, *high* means sophisticated APT malware or 0-day attack', 'formdesc' => 'Risk levels: low: mass-malware medium: APT malware high: sophisticated APT malware or 0-day attack'),
         'classification' => array('desc' => 'Set the Traffic Light Protocol classification. <ol><li><em>TLP:AMBER</em>- Share only within the organization on a need-to-know basis</li><li><em>TLP:GREEN:NeedToKnow</em>- Share within your constituency on the need-to-know basis.</li><li><em>TLP:GREEN</em>- Share within your constituency.</li></ol>'),
-        'submittedioc' => array('desc' => '', 'formdesc' => ''),
         'analysis' => array('desc' => 'Analysis Levels: *Initial* means the event has just been created, *Ongoing* means that the event is being populated, *Complete* means that the event\'s creation is complete', 'formdesc' => 'Analysis levels: Initial: event has been started Ongoing: event population is in progress Complete: event creation has finished'),
         'distribution' => array('desc' => 'Describes who will have access to the event.')
     );
@@ -118,14 +137,13 @@ class Event extends AppModel
         'kunai' => ['json', 'KunaiExport', 'json'],
         'netfilter' => array('txt', 'NetfilterExport', 'sh'),
         'opendata' => array('txt', 'OpendataExport', 'txt'),
-        'openioc' => array('xml', 'OpeniocExport', 'ioc'),
         'rpz' => array('txt', 'RPZExport', 'rpz'),
         'snort' => array('txt', 'NidsSnortExport', 'rules'),
         'stix' => array('xml', 'Stix1Export', 'xml'),
-        'stix-json' => array('json', 'Stix1Export', 'json'),
         'stix2' => array('json', 'Stix2Export', 'json'),
         'suricata' => array('txt', 'NidsSuricataExport', 'rules'),
         'text' => array('text', 'TextExport', 'txt'),
+        'xlsx' => array('xlsx', 'XlsxExport', 'xlsx'),
         'xml' => array('xml', 'XmlExport', 'xml'),
         'yara' => array('txt', 'YaraExport', 'yara'),
         'yara-json' => array('json', 'YaraExport', 'json')
@@ -232,6 +250,10 @@ class Event extends AppModel
             'valueNotEmpty' => array(
                 'rule' => array('valueNotEmpty'),
                 'required' => true
+            ),
+            'maxBytes' => array(
+                'rule' => array('maxBytes', 65535),
+                'message' => 'Event info cannot be longer than 65535 bytes.',
             ),
         ),
         'user_id' => array(
@@ -378,7 +400,6 @@ class Event extends AppModel
                 'comment' => __('Automatically blocked by deleting event'),
             ));
         }
-
         if (!empty($this->data['Event']['id'])) {
             if ($this->pubToZmq('event')) {
                 $pubSubTool = $this->getPubSubTool();
@@ -507,7 +528,19 @@ class Event extends AppModel
         if (empty($this->data['Event']['uuid'])) {
             $this->data['Event']['uuid'] = CakeText::uuid();
         }
-        $this->__beforeSaveData = $this->data['Event'];
+        // remember the stored distribution/SG so afterSave can tell whether
+        // this save actually changed them and refresh the correlations if so
+        $this->__beforeSaveData = null;
+        if (!empty($this->data['Event']['id'])) {
+            $stored = $this->find('first', [
+                'recursive' => -1,
+                'conditions' => ['Event.id' => $this->data['Event']['id']],
+                'fields' => ['Event.distribution', 'Event.sharing_group_id'],
+            ]);
+            if (!empty($stored)) {
+                $this->__beforeSaveData = $stored['Event'];
+            }
+        }
 
         $trigger_id = 'event-before-save';
         if ($this->isTriggerCallable($trigger_id)) {
@@ -672,13 +705,34 @@ class Event extends AppModel
      * Gets the logged in user + an array of events, attaches the correlation count to each
      * @param array $user
      * @param array $events
+     * @param bool $excludeNonCorrelating Count only the related events that the
+     *      event view can actually show a correlation for, within
+     *      INDEX_CORRELATION_LIMIT correlations; `correlation_count_more` marks
+     *      a count that stopped there
      * @return array
      */
-    public function attachCorrelationCountToEvents(array $user, array $events)
+    public function attachCorrelationCountToEvents(array $user, array $events, bool $excludeNonCorrelating = false)
     {
         $sgids = $this->SharingGroup->authorizedIds($user);
+        if ($excludeNonCorrelating) {
+            if (empty($sgids)) {
+                $sgids = [-1];
+            }
+            $counts = $this->Attribute->Correlation->countRelatedEventsFor(
+                $user,
+                array_map('intval', array_column(array_column($events, 'Event'), 'id')),
+                $sgids,
+                self::INDEX_CORRELATION_LIMIT
+            );
+            foreach ($events as &$event) {
+                list($count, $more) = $counts[(int)$event['Event']['id']] ?? [0, false];
+                $event['Event']['correlation_count'] = $count;
+                $event['Event']['correlation_count_more'] = $more;
+            }
+            return $events;
+        }
         foreach ($events as &$event) {
-            $event['Event']['correlation_count'] = $this->getRelatedEventCount($user, $event['Event']['id'], $sgids);
+            $event['Event']['correlation_count'] = $this->getRelatedEventCount($user, $event['Event']['id'], $sgids, $excludeNonCorrelating);
         }
         return $events;
     }
@@ -686,16 +740,154 @@ class Event extends AppModel
     public function attachSightingsCountToEvents(array $user, array $events)
     {
         $eventIds = array_column(array_column($events, 'Event'), 'id');
-        $this->Sighting->virtualFields['count'] = 'count(Sighting.id)';
-        $sightings = $this->Sighting->find('list', array(
-            'fields' => array('Sighting.event_id', 'Sighting.count'),
-            'conditions' => array('event_id' => $eventIds),
-            'group' => array('event_id')
-        ));
+        $sightings = $this->Sighting->countForEvents($user, $eventIds);
         foreach ($events as $key => $event) {
-            $events[$key]['Event']['sightings_count'] = isset($sightings[$event['Event']['id']]) ? $sightings[$event['Event']['id']] : 0;
+            $events[$key]['Event']['sightings_count'] = $sightings[$event['Event']['id']] ?? 0;
         }
         return $events;
+    }
+
+    /**
+     * Attaches two extra counters to each event of an index list:
+     *  - `object_count`: number of (non-deleted) objects in the event
+     *  - `attribute_count_no_objects`: number of (non-deleted) attributes that
+     *    are NOT part of an object (object_id = 0).
+     *
+     * @param array $events
+     * @return array
+     */
+    public function attachObjectAndAttributeCountToEvents(array $events)
+    {
+        $eventIds = array_column(array_column($events, 'Event'), 'id');
+        if (empty($eventIds)) {
+            return $events;
+        }
+        $events = $this->attachObjectCountToEvents($events);
+        $attributeCounts = $this->Attribute->find('all', array(
+            'fields' => array('Attribute.event_id', 'COUNT(Attribute.id) as count'),
+            'conditions' => array('Attribute.event_id' => $eventIds, 'Attribute.deleted' => 0, 'Attribute.object_id' => 0),
+            'recursive' => -1,
+            'group' => array('Attribute.event_id'),
+            'forceIndexHint' => $this->Attribute->looseAttributeIndex(),
+        ));
+        $attributeCounts = Hash::combine($attributeCounts, '{n}.Attribute.event_id', '{n}.0.count');
+        foreach ($events as $key => $event) {
+            $eventId = $event['Event']['id'];
+            $events[$key]['Event']['attribute_count_no_objects'] = isset($attributeCounts[$eventId]) ? (int)$attributeCounts[$eventId] : 0;
+        }
+        return $events;
+    }
+
+    /**
+     * Attaches `object_count`, the number of (non-deleted) objects, to each
+     * event of an index list.
+     *
+     * @param array $events
+     * @param int|null $limit Read at most this many objects per event;
+     *      `object_count_more` marks a count that stopped there
+     * @return array
+     */
+    public function attachObjectCountToEvents(array $events, $limit = null)
+    {
+        $eventIds = array_column(array_column($events, 'Event'), 'id');
+        if (empty($eventIds)) {
+            return $events;
+        }
+        if ($limit === null) {
+            $objectCounts = $this->Object->find('all', array(
+                'fields' => array('Object.event_id', 'COUNT(Object.id) as count'),
+                'conditions' => array('Object.event_id' => $eventIds, 'Object.deleted' => 0),
+                'recursive' => -1,
+                'group' => array('Object.event_id'),
+            ));
+            $objectCounts = Hash::combine($objectCounts, '{n}.Object.event_id', '{n}.0.count');
+        } else {
+            $objectCounts = $this->__countUpTo($this->Object, $eventIds, $limit + 1);
+        }
+        foreach ($events as $key => $event) {
+            $count = (int)($objectCounts[$event['Event']['id']] ?? 0);
+            if ($limit !== null) {
+                $events[$key]['Event']['object_count_more'] = $count > $limit;
+                $count = min($count, $limit);
+            }
+            $events[$key]['Event']['object_count'] = $count;
+        }
+        return $events;
+    }
+
+    /**
+     * Attaches `attributes_in_objects_only` to each event of an index list:
+     * true when it has attributes but none outside an object, which the
+     * event view's Attributes tab leaves out. One index probe per event that
+     * has objects; the others are not looked at.
+     *
+     * @param array $events with `object_count` attached
+     * @return array
+     */
+    public function attachAttributesInObjectsOnlyToEvents(array $events)
+    {
+        $eventIds = [];
+        foreach ($events as $event) {
+            if (!empty($event['Event']['attribute_count']) && !empty($event['Event']['object_count'])) {
+                $eventIds[] = (int)$event['Event']['id'];
+            }
+        }
+        $loose = empty($eventIds)
+            ? []
+            : $this->__countUpTo($this->Attribute, $eventIds, 1, ['Attribute.object_id' => 0]);
+        foreach ($events as $key => $event) {
+            $events[$key]['Event']['attributes_in_objects_only'] = ($loose[(int)$event['Event']['id']] ?? null) === 0;
+        }
+        return $events;
+    }
+
+    /**
+     * @param Model $model Object or Attribute
+     * @param array $eventIds
+     * @param int $limit
+     * @param array $conditions on top of the event and not deleted
+     * @return array event id => non-deleted rows, at most $limit
+     */
+    private function __countUpTo(Model $model, array $eventIds, $limit, array $conditions = [])
+    {
+        $db = $model->getDataSource();
+        $counts = [];
+        foreach (array_chunk($eventIds, 50) as $chunk) {
+            $branches = [];
+            foreach ($chunk as $eventId) {
+                $counts[$eventId] = 0;
+                $branches[] = '(' . $db->buildStatement([
+                    'fields' => [sprintf('%d AS %s', $eventId, $db->name('event_id'))],
+                    'table' => $db->fullTableName($model),
+                    'alias' => $model->alias,
+                    'conditions' => [
+                        $model->alias . '.event_id' => (int)$eventId,
+                        $model->alias . '.deleted' => 0,
+                    ] + $conditions,
+                    'order' => null,
+                    'group' => null,
+                    'limit' => $limit,
+                    'offset' => null,
+                ], $model) . ')';
+            }
+            $rows = $db->fetchAll(
+                sprintf(
+                    'SELECT %s, COUNT(*) AS %s FROM (%s) AS %s GROUP BY %s',
+                    $db->name('event_id'),
+                    $db->name('n'),
+                    implode(' UNION ALL ', $branches),
+                    $db->name('capped'),
+                    $db->name('event_id')
+                ),
+                [],
+                ['cache' => false]
+            );
+            foreach ($rows as $row) {
+                $row = ($row['capped'] ?? []) + ($row[0] ?? []);
+                $counts[(int)$row['event_id']] = (int)$row['n'];
+            }
+        }
+        return $counts;
     }
 
     public function attachProposalsCountToEvents($user, $events)
@@ -714,44 +906,21 @@ class Event extends AppModel
         return $events;
     }
 
-    public function attachDiscussionsCountToEvents($user, $events)
-    {
-        $eventIds = array_column(array_column($events, 'Event'), 'id');
-        $this->Thread = ClassRegistry::init('Thread');
-        $threads = $this->Thread->find('list', array(
-            'conditions' => array('Thread.event_id' => $eventIds),
-            'fields' => array('Thread.event_id', 'Thread.id')
-        ));
-        $posts = $this->Thread->Post->find('all', array(
-            'conditions' => array('Post.thread_id' => $threads),
-            'recursive' => -1,
-            'fields' => array('Count(id) AS post_count', 'thread_id', 'max(date_modified) as last_post'),
-            'group' => array('Post.thread_id')
-        ));
-        $event_threads = array();
-        foreach ($posts as $k => $v) {
-            foreach ($threads as $k2 => $v2) {
-                if ($v2 == $v['Post']['thread_id']) {
-                    $event_threads[$k2] = array(
-                        'post_count' => $v[0]['post_count'],
-                        'last_post' => strtotime($v[0]['last_post'])
-                    );
-                }
-            }
-        }
-        foreach ($events as $k => $v) {
-            $events[$k]['Event']['post_count'] = !empty($event_threads[$events[$k]['Event']['id']]) ? $event_threads[$events[$k]['Event']['id']]['post_count'] : 0;
-            $events[$k]['Event']['last_post'] = !empty($event_threads[$events[$k]['Event']['id']]) ? $event_threads[$events[$k]['Event']['id']]['last_post'] : 0;
-        }
-        return $events;
-    }
-
-    public function getRelatedEventCount(array $user, $eventId, $sgids)
+    /**
+     * @param array $user
+     * @param int $eventId
+     * @param array $sgids
+     * @param bool $excludeNonCorrelating Count only the related events that
+     *      getRelatedAttributes() can actually return a correlation for - see
+     *      Correlation::getRelatedEventIds()
+     * @return int
+     */
+    public function getRelatedEventCount(array $user, $eventId, $sgids, bool $excludeNonCorrelating = false)
     {
         if (!isset($sgids) || empty($sgids)) {
             $sgids = array(-1);
         }
-        return count($this->Attribute->Correlation->getRelatedEventIds($user, $eventId, $sgids));
+        return count($this->Attribute->Correlation->getRelatedEventIds($user, $eventId, $sgids, $excludeNonCorrelating));
     }
 
     private function getRelatedEvents($user, $eventId, $sgids)
@@ -764,12 +933,14 @@ class Event extends AppModel
             return [];
         }
         // now look up the event data for these attributes
+        // the correlation row's distribution columns are a snapshot and carry no
+        // published flag, so scope the events themselves
+        $conditions = $this->createEventConditions($user);
+        $conditions['Event.id'] = $relatedEventIds;
         $relatedEvents =  $this->find(
             'all',
             [
-                'conditions' => [
-                    'Event.id' => $relatedEventIds
-                ],
+                'conditions' => $conditions,
                 'recursive' => -1,
                 'order' => 'date DESC',
                 'fields' => [
@@ -811,6 +982,528 @@ class Event extends AppModel
         $sgids = $this->SharingGroup->authorizedIds($user);
         $relatedAttributes = $this->Correlation->getAttributesRelatedToEvent($user, $eventIds, $sgids);
         return $relatedAttributes;
+    }
+
+    /**
+     * Correlation counts for an event, per attribute, object and
+     * correlated event — the same correlations getRelatedAttributes()
+     * returns, bounded by MISP.max_correlations_per_event like it.
+     *
+     * @param array $user
+     * @param int $eventId
+     * @return array
+     */
+    public function getCorrelationCounts(array $user, $eventId)
+    {
+        $related = $this->getRelatedAttributes($user, $eventId);
+        $visible = [];
+        if (!empty($related)) {
+            $attributes = $this->Attribute->fetchAttributesSimple($user, [
+                'conditions' => [
+                    'Attribute.id' => array_keys($related),
+                    'Attribute.event_id' => $eventId,
+                    'Attribute.deleted' => 0,
+                ],
+                'fields' => ['Attribute.id', 'Attribute.uuid'],
+                'contain' => [
+                    'Event' => ['fields' => ['Event.id']],
+                    'Object' => ['fields' => ['Object.uuid']],
+                ],
+            ]);
+            foreach ($attributes as $attribute) {
+                $visible[] = [
+                    'id' => $attribute['Attribute']['id'],
+                    'uuid' => $attribute['Attribute']['uuid'],
+                    'object_uuid' => $attribute['Object']['uuid'] ?? null,
+                ];
+            }
+        }
+        App::uses('CorrelationCountTool', 'Tools');
+        $counts = CorrelationCountTool::aggregate($related, $visible);
+        $counts['limit'] = (int)(Configure::read('MISP.max_correlations_per_event') ?: 5000);
+        return $counts;
+    }
+
+    /**
+     * getCorrelationCounts() for attributes of other events drawn beside
+     * this one, leaving out what correlates back into it.
+     *
+     * @param array $user
+     * @param int $eventId
+     * @param array $attributeUuids
+     * @return array
+     */
+    public function getForeignCorrelationCounts(array $user, $eventId, array $attributeUuids)
+    {
+        [$related, $visible] = $this->foreignAttributeCorrelations($user, $eventId, $attributeUuids);
+        App::uses('CorrelationCountTool', 'Tools');
+        return CorrelationCountTool::aggregate($related, $visible);
+    }
+
+    /**
+     * Correlations of attributes outside the event, into any event but it.
+     *
+     * @param array $user
+     * @param int $eventId
+     * @param array $attributeUuids
+     * @return array [rows keyed by attribute id as getRelatedAttributes()
+     *               shapes them, the attributes as ['id', 'uuid', 'object_uuid']]
+     */
+    private function foreignAttributeCorrelations(array $user, $eventId, array $attributeUuids)
+    {
+        $uuids = array_values(array_unique(array_filter($attributeUuids, 'is_string')));
+        if (empty($uuids)) {
+            return [[], []];
+        }
+        $attributes = $this->Attribute->fetchAttributesSimple($user, [
+            'conditions' => [
+                'Attribute.uuid' => $uuids,
+                'Attribute.event_id !=' => $eventId,
+                'Attribute.deleted' => 0,
+            ],
+            'fields' => ['Attribute.id', 'Attribute.uuid', 'Attribute.event_id'],
+            'contain' => [
+                'Event' => ['fields' => ['Event.id']],
+                'Object' => ['fields' => ['Object.uuid']],
+            ],
+        ]);
+        $byEvent = [];
+        $visible = [];
+        foreach ($attributes as $attribute) {
+            $byEvent[$attribute['Attribute']['event_id']][] = $attribute['Attribute']['id'];
+            $visible[] = [
+                'id' => $attribute['Attribute']['id'],
+                'uuid' => $attribute['Attribute']['uuid'],
+                'object_uuid' => $attribute['Object']['uuid'] ?? null,
+            ];
+        }
+        $sgids = $this->SharingGroup->authorizedIds($user);
+        $related = [];
+        foreach ($byEvent as $ownerId => $ids) {
+            $rows = $this->Attribute->Correlation->getAttributeCorrelations($user, $ownerId, $sgids, $ids);
+            foreach ($rows as $attributeId => $list) {
+                $list = array_values(array_filter($list, function ($row) use ($eventId) {
+                    return (string)$row['id'] !== (string)$eventId;
+                }));
+                if (!empty($list)) {
+                    $related[$attributeId] = $list;
+                }
+            }
+        }
+        return [$related, $visible];
+    }
+
+    /**
+     * The correlations getCorrelationCounts() and getForeignCorrelationCounts()
+     * count, as pairs: a source attribute and the attribute it correlates
+     * with elsewhere.
+     *
+     * @param array $user
+     * @param int $eventId
+     * @param array $attributeUuids only these attributes, the event's or drawn
+     *              beside it from other events; all of the event's when empty
+     * @param array $relatedEventIds only correlations into these events; all when empty
+     * @return array 'pairs': list of ['source_uuid', 'Attribute', 'Event', 'Object'],
+     *               Object null unless the user may read it; 'objects': those
+     *               objects as MispObject::fetchGraphObjects() shapes them
+     */
+    public function getCorrelatedAttributes(array $user, $eventId, array $attributeUuids = [], array $relatedEventIds = [])
+    {
+        $none = ['pairs' => [], 'objects' => []];
+        $wanted = array_flip(array_map('strval', $relatedEventIds));
+        $pairs = [];
+        $collect = function (array $related, array $sources) use ($wanted, &$pairs) {
+            foreach ($sources as $source) {
+                foreach ($related[$source['id']] ?? [] as $row) {
+                    if (!empty($wanted) && !isset($wanted[(string)$row['id']])) {
+                        continue;
+                    }
+                    $pairs[] = [$source['uuid'], $row['attribute_id']];
+                }
+            }
+        };
+
+        $related = $this->getRelatedAttributes($user, $eventId);
+        if (!empty($related)) {
+            $conditions = [
+                'Attribute.id' => array_keys($related),
+                'Attribute.event_id' => $eventId,
+                'Attribute.deleted' => 0,
+            ];
+            if (!empty($attributeUuids)) {
+                $conditions['Attribute.uuid'] = array_values($attributeUuids);
+            }
+            $sources = $this->Attribute->fetchAttributesSimple($user, [
+                'conditions' => $conditions,
+                'fields' => ['Attribute.id', 'Attribute.uuid'],
+                'contain' => ['Event' => ['fields' => ['Event.id']], 'Object' => ['fields' => ['Object.id']]],
+            ]);
+            $collect($related, array_column($sources, 'Attribute'));
+        }
+        if (!empty($attributeUuids)) {
+            [$foreign, $foreignSources] = $this->foreignAttributeCorrelations($user, $eventId, $attributeUuids);
+            $collect($foreign, $foreignSources);
+        }
+        if (empty($pairs)) {
+            return $none;
+        }
+
+        $targets = $this->Attribute->fetchAttributesSimple($user, [
+            'conditions' => [
+                'Attribute.id' => array_unique(array_column($pairs, 1)),
+                'Attribute.deleted' => 0,
+            ],
+            'fields' => ['Attribute.id', 'Attribute.uuid', 'Attribute.type', 'Attribute.category', 'Attribute.value'],
+            'contain' => [
+                'Event' => ['fields' => ['Event.id', 'Event.uuid', 'Event.info']],
+                'Object' => ['fields' => ['Object.id', 'Object.uuid', 'Object.name']],
+            ],
+        ]);
+        $byId = [];
+        $objectIds = [];
+        foreach ($targets as $target) {
+            $byId[$target['Attribute']['id']] = $target;
+            if (!empty($target['Object']['id'])) {
+                $objectIds[$target['Object']['id']] = true;
+            }
+        }
+        $objects = empty($objectIds) ? [] : $this->Object->fetchGraphObjects($user, [
+            'Object.id' => array_map('strval', array_keys($objectIds)),
+        ]);
+
+        $result = [];
+        foreach ($pairs as [$sourceUuid, $targetId]) {
+            if (!isset($byId[$targetId])) {
+                continue;
+            }
+            $target = $byId[$targetId];
+            $result[] = [
+                'source_uuid' => $sourceUuid,
+                'Attribute' => $target['Attribute'],
+                'Event' => $target['Event'],
+                'Object' => isset($objects[$target['Object']['uuid'] ?? '']) ? $target['Object'] : null,
+            ];
+        }
+        return ['pairs' => $result, 'objects' => $objects];
+    }
+
+    /**
+     * What the Pivot Explorer's event card draws for each of these events:
+     * the index row, its tags and galaxy clusters, none of its content.
+     *
+     * @param array $user
+     * @param array $eventIds
+     * @return array keyed by event id
+     */
+    public function correlatedEventCards(array $user, array $eventIds)
+    {
+        if (empty($eventIds)) {
+            return [];
+        }
+        $conditions = $this->createEventConditions($user);
+        $conditions['AND'][] = ['Event.id' => array_values($eventIds)];
+        $events = $this->find('all', [
+            'conditions' => $conditions,
+            'recursive' => -1,
+            'fields' => [
+                'Event.id', 'Event.uuid', 'Event.info', 'Event.date',
+                'Event.published', 'Event.publish_timestamp',
+                'Event.distribution', 'Event.attribute_count',
+            ],
+            'contain' => [
+                'Orgc' => ['fields' => ['Orgc.name', 'Orgc.uuid']],
+                'EventTag' => [
+                    'fields' => [
+                        'EventTag.event_id', 'EventTag.tag_id',
+                        'EventTag.local', 'EventTag.relationship_type',
+                    ],
+                ],
+            ],
+        ]);
+        $events = $this->attachTagsToEvents($events);
+        $events = ClassRegistry::init('GalaxyCluster')
+            ->attachClustersToEventIndex($user, $events, true);
+        $events = $this->attachObjectCountToEvents($events);
+
+        $cards = [];
+        foreach ($events as $event) {
+            $card = $event['Event'];
+            $card['Orgc'] = $event['Orgc'];
+            $card['Tag'] = [];
+            foreach ($event['EventTag'] as $eventTag) {
+                $card['Tag'][] = [
+                    'name' => $eventTag['Tag']['name'],
+                    'colour' => $eventTag['Tag']['colour'],
+                    'is_galaxy' => $eventTag['Tag']['is_galaxy'],
+                ];
+            }
+            $galaxies = [];
+            foreach ($event['GalaxyCluster'] ?? [] as $cluster) {
+                $type = $cluster['Galaxy']['type'] ?? $cluster['type'];
+                $galaxies[$type]['type'] = $type;
+                $galaxies[$type]['name'] = $cluster['Galaxy']['name'] ?? $type;
+                $galaxies[$type]['GalaxyCluster'][] = [
+                    'value' => $cluster['value'],
+                    'tag_name' => $cluster['tag_name'],
+                    'uuid' => $cluster['uuid'],
+                ];
+            }
+            $card['Galaxy'] = array_values($galaxies);
+            $cards[$card['id']] = $card;
+        }
+        return $cards;
+    }
+
+    /**
+     * How many landing units an event's slice holds: each matching attribute
+     * inside an object stands for that object, each other one for itself.
+     *
+     * @param array $user
+     * @param int $eventId
+     * @param array $options slice ('all'|'ids'|'network'), q, types, category,
+     *                       ids (null|bool), exclude (object and attribute uuids)
+     * @return array ['total' => units, 'by_type' and 'by_category' =>
+     *               matching attributes, each ignoring its own narrowing]
+     */
+    public function cardElementCounts(array $user, $eventId, array $options)
+    {
+        $units = $this->Attribute->find('first', [
+            'fields' => ['COUNT(DISTINCT NULLIF(Attribute.object_id, 0)) AS objects', 'SUM(Attribute.object_id = 0) AS free'],
+        ] + $this->cardElementQuery($user, $eventId, $options));
+        $result = ['total' => (int)$units[0]['objects'] + (int)$units[0]['free']];
+        $groups = [
+            'by_type' => ['types', 'Attribute.type', 'type'],
+            'by_category' => ['category', 'Attribute.category', 'category'],
+        ];
+        foreach ($groups as $key => [$skip, $field, $column]) {
+            $rows = $this->Attribute->find('all', [
+                'fields' => [$field, 'COUNT(*) AS n'],
+                'group' => [$field],
+            ] + $this->cardElementQuery($user, $eventId, $options, $skip));
+            $result[$key] = [];
+            foreach ($rows as $row) {
+                $result[$key][$row['Attribute'][$column]] = (int)$row[0]['n'];
+            }
+        }
+        return $result;
+    }
+
+    /**
+     * The slice cardElementCounts() counts: the objects holding a matching
+     * attribute, with all their live attributes, and the matching attributes
+     * outside any object.
+     *
+     * @param array $user
+     * @param int $eventId
+     * @param array $options as for cardElementCounts()
+     * @return array 'attributes': free attributes; 'objects': as
+     *               MispObject::fetchGraphObjects() shapes them; 'matched':
+     *               the uuids of the attributes that matched
+     */
+    public function cardElements(array $user, $eventId, array $options)
+    {
+        $rows = $this->Attribute->find('all', [
+            'fields' => ['Attribute.id', 'Attribute.uuid', 'Attribute.object_id'],
+            'order' => ['Attribute.id'],
+        ] + $this->cardElementQuery($user, $eventId, $options));
+        $objectIds = [];
+        $freeIds = [];
+        $matched = [];
+        foreach ($rows as $row) {
+            $attribute = $row['Attribute'];
+            $matched[] = $attribute['uuid'];
+            if (empty($attribute['object_id'])) {
+                $freeIds[] = $attribute['id'];
+            } else {
+                $objectIds[$attribute['object_id']] = true;
+            }
+        }
+        $objects = empty($objectIds) ? [] : $this->Object->fetchGraphObjects($user, [
+            'Object.id' => array_map('strval', array_keys($objectIds)),
+            'Object.event_id' => $eventId,
+        ]);
+        $attributes = [];
+        if (!empty($freeIds)) {
+            $free = $this->Attribute->find('all', [
+                'conditions' => ['Attribute.id' => $freeIds],
+                'contain' => ['AttributeTag' => ['Tag']],
+                'order' => ['Attribute.id'],
+            ]);
+            $orgId = $this->find('first', [
+                'conditions' => ['Event.id' => $eventId],
+                'fields' => ['Event.org_id'],
+                'recursive' => -1,
+            ])['Event']['org_id'];
+            $attributes = $this->Object->graphAttributes($user, array_map(function ($row) {
+                return $row['Attribute'] + ['AttributeTag' => $row['AttributeTag']];
+            }, $free), $orgId);
+        }
+        return ['attributes' => $attributes, 'objects' => $objects, 'matched' => $matched];
+    }
+
+    /**
+     * The live attributes of $eventId the user may read in one slice,
+     * narrowed, with Event and Object joined. $skip leaves out one narrowing
+     * ('types' or 'category'), for that facet's own counts.
+     */
+    private function cardElementQuery(array $user, $eventId, array $options, $skip = null)
+    {
+        $conditions = $this->Attribute->buildConditions($user);
+        $conditions['AND'][] = ['Attribute.event_id' => $eventId, 'Attribute.deleted' => 0];
+        $conditions['AND'][] = ['OR' => ['Attribute.object_id' => 0, 'Object.deleted' => 0]];
+        if ($options['slice'] === 'ids') {
+            $conditions['AND'][] = ['Attribute.to_ids' => 1];
+        } elseif ($options['ids'] !== null) {
+            $conditions['AND'][] = ['Attribute.to_ids' => $options['ids'] ? 1 : 0];
+        }
+        if ($options['slice'] === 'network') {
+            App::uses('NetworkIndicators', 'Tools/PivotExplorer');
+            $conditions['AND'][] = NetworkIndicators::conditions();
+        }
+        if ($options['q'] !== '') {
+            $like = '%' . addcslashes($options['q'], '%_\\') . '%';
+            // value1 and value2 are case-insensitive, the rest is not.
+            $lower = mb_strtolower($like);
+            $conditions['AND'][] = ['OR' => [
+                'Attribute.value1 LIKE' => $like,
+                'Attribute.value2 LIKE' => $like,
+                'LOWER(Attribute.comment) LIKE' => $lower,
+                'LOWER(Attribute.object_relation) LIKE' => $lower,
+                'LOWER(Object.name) LIKE' => $lower,
+            ]];
+        }
+        if (!empty($options['types']) && $skip !== 'types') {
+            $conditions['AND'][] = ['Attribute.type' => $options['types']];
+        }
+        if ($options['category'] !== '' && $skip !== 'category') {
+            $conditions['AND'][] = ['Attribute.category' => $options['category']];
+        }
+        if (!empty($options['exclude'])) {
+            $conditions['AND'][] = ['Attribute.uuid !=' => $options['exclude']];
+            $conditions['AND'][] = ['OR' => ['Attribute.object_id' => 0, 'Object.uuid !=' => $options['exclude']]];
+        }
+        return [
+            // Callbacks are off: the value search is rewritten here, bounded
+            // by the event so its unanchored LIKE is checked per row
+            'conditions' => ClassRegistry::init('AttributeValue')
+                ->rewriteConditions($conditions, 'Attribute', true),
+            'joins' => [
+                ['table' => 'events', 'alias' => 'Event', 'type' => 'INNER', 'conditions' => ['Event.id = Attribute.event_id']],
+                ['table' => 'objects', 'alias' => 'Object', 'type' => 'LEFT', 'conditions' => ['Object.id = Attribute.object_id']],
+            ],
+            'recursive' => -1,
+            'callbacks' => false,
+            'order' => false,
+        ];
+    }
+
+    /**
+     * The events other than $eventId that carry these tags, on the event
+     * itself or on one of its live attributes, as correlatedEventCards()
+     * draws them, newest first.
+     *
+     * @param array $user
+     * @param int $eventId
+     * @param array $tagNames
+     * @param string $mode 'and' for events carrying every tag, 'or' for any
+     * @param int $limit
+     * @return array ['total' => int, 'events' => list of cards], each card
+     *               with 'matched' => [tag name => 'event'|'attribute']
+     */
+    public function taggedEventCards(array $user, $eventId, array $tagNames, $mode = 'and', $limit = 200)
+    {
+        $none = ['total' => 0, 'events' => []];
+        $tagNames = array_values(array_unique(array_filter(array_map('strval', $tagNames), 'strlen')));
+        if (empty($tagNames)) {
+            return $none;
+        }
+        $Tag = $this->EventTag->Tag;
+        $tags = $Tag->find('list', [
+            'conditions' => array_merge($Tag->createConditions($user), ['Tag.name' => $tagNames]),
+            'fields' => ['Tag.id', 'Tag.name'],
+            'recursive' => -1,
+        ]);
+        if (empty($tags) || ($mode === 'and' && count(array_unique($tags)) < count($tagNames))) {
+            return $none;
+        }
+
+        $matched = [];
+        $eventTags = $this->EventTag->find('all', [
+            'conditions' => ['EventTag.tag_id' => array_keys($tags)],
+            'fields' => ['DISTINCT EventTag.event_id', 'EventTag.tag_id'],
+            'recursive' => -1,
+        ]);
+        foreach ($eventTags as $row) {
+            $matched[$row['EventTag']['event_id']][$tags[$row['EventTag']['tag_id']]] = 'event';
+        }
+
+        $conditions = [
+            ['AttributeTag.tag_id' => array_keys($tags)],
+            ['Attribute.deleted' => 0],
+            ['OR' => ['Attribute.object_id' => 0, 'Object.deleted' => 0]],
+        ];
+        $acl = $this->Attribute->buildConditions($user);
+        if (!empty($acl)) {
+            $conditions[] = $acl;
+        }
+        $attributeTags = $this->Attribute->find('all', [
+            'conditions' => ['AND' => $conditions],
+            'fields' => ['DISTINCT Attribute.event_id', 'AttributeTag.tag_id'],
+            'joins' => [
+                [
+                    'table' => 'attribute_tags',
+                    'alias' => 'AttributeTag',
+                    'type' => 'INNER',
+                    'conditions' => ['AttributeTag.attribute_id = Attribute.id'],
+                ],
+                [
+                    'table' => 'events',
+                    'alias' => 'Event',
+                    'type' => 'INNER',
+                    'conditions' => ['Event.id = Attribute.event_id'],
+                ],
+                [
+                    'table' => 'objects',
+                    'alias' => 'Object',
+                    'type' => 'LEFT',
+                    'conditions' => ['Object.id = Attribute.object_id'],
+                ],
+            ],
+            'recursive' => -1,
+            'order' => [],
+        ]);
+        foreach ($attributeTags as $row) {
+            $name = $tags[$row['AttributeTag']['tag_id']];
+            $matched[$row['Attribute']['event_id']][$name] ??= 'attribute';
+        }
+
+        unset($matched[$eventId]);
+        if ($mode === 'and') {
+            $wanted = count($tagNames);
+            $matched = array_filter($matched, function ($m) use ($wanted) {
+                return count($m) === $wanted;
+            });
+        }
+        if (empty($matched)) {
+            return $none;
+        }
+
+        $conditions = $this->createEventConditions($user);
+        $conditions['AND'][] = ['Event.id' => array_keys($matched)];
+        $visible = $this->find('column', [
+            'conditions' => $conditions,
+            'fields' => ['Event.id'],
+            'order' => ['Event.timestamp DESC', 'Event.id DESC'],
+        ]);
+        $ids = array_slice($visible, 0, $limit);
+        $cards = $this->correlatedEventCards($user, $ids);
+        $events = [];
+        foreach ($ids as $id) {
+            if (isset($cards[$id])) {
+                $events[] = $cards[$id] + ['matched' => $matched[$id]];
+            }
+        }
+        return ['total' => count($visible), 'events' => $events];
     }
 
     /**
@@ -901,6 +1594,7 @@ class Event extends AppModel
         if (!isset($server['Server']['internal'])) {
             throw new InvalidArgumentException('Invalid Server array provided.');
         }
+        $this->Server = ClassRegistry::init('Server');
 
         // This check is probably redundant, because it should be checked in also in `checkDistributionForPush`
         // But keep it here just for sure
@@ -935,6 +1629,9 @@ class Event extends AppModel
     {
         $this->Server = ClassRegistry::init('Server');
 
+        if (empty($event['Event']['published'])) {
+            return 'The event is not published, which blocks it from being pushed.';
+        }
         if (empty($this->Server->eventFilterPushableServers($event, [$server]))) {
             return 'The server rules blocks it from being pushed.';
         }
@@ -1139,14 +1836,14 @@ class Event extends AppModel
                 $data['EventReport'][$key] = $this->__updateEventReportForSync($report, $server);
                 if (empty($data['EventReport'][$key])) {
                     unset($data['EventReport'][$key]);
+                } else {
+                    $data['EventReport'][$key] = $this->__removeNonExportableTags($data['EventReport'][$key], 'EventReport', $server);
                 }
             }
             $data['EventReport'] = array_values($data['EventReport']);
         }
         if (isset($data['EventReport']) && empty($data['EventReport'])) {
             unset($data['EventReport']);
-        } else {
-            $data['EventReport'][$key] = $this->__removeNonExportableTags($data['EventReport'][$key], 'EventReport', $server);
         }
         return $data;
     }
@@ -1347,13 +2044,6 @@ class Event extends AppModel
     public function quickDelete(array $event)
     {
         $id = (int)$event['Event']['id'];
-        $this->Thread = ClassRegistry::init('Thread');
-        $thread = $this->Thread->find('first', array(
-            'conditions' => array('Thread.event_id' => $id),
-            'fields' => array('Thread.id'),
-            'recursive' => -1
-        ));
-        $thread_id = !empty($thread) ? (int)$thread['Thread']['id'] : false;
         $relations = array(
             array(
                 'table' => 'attributes',
@@ -1372,11 +2062,6 @@ class Event extends AppModel
             ),
             array(
                 'table' => 'attribute_tags',
-                'foreign_key' => 'event_id',
-                'value' => $id
-            ),
-            array(
-                'table' => 'threads',
                 'foreign_key' => 'event_id',
                 'value' => $id
             ),
@@ -1404,15 +2089,13 @@ class Event extends AppModel
                 'table' => 'event_reports',
                 'foreign_key' => 'event_id',
                 'value' => $id
+            ),
+            array(
+                'table' => 'event_graph',
+                'foreign_key' => 'event_id',
+                'value' => $id
             )
         );
-        if ($thread_id) {
-            $relations[] =  array(
-                'table' => 'posts',
-                'foreign_key' => 'thread_id',
-                'value' => $thread_id
-            );
-        }
         if (!Configure::read('MISP.completely_disable_correlation')) {
             $correlationTableName = $this->Attribute->Correlation->getTableName();
             array_push(
@@ -1430,8 +2113,36 @@ class Event extends AppModel
             );
         }
 
+        // rows keyed by the event's reports or attributes rather than the event itself,
+        // looked up before the raw deletes below remove their parents
+        $reportIds = $this->EventReport->find('column', [
+            'conditions' => ['EventReport.event_id' => $id],
+            'fields' => ['EventReport.id'],
+        ]);
+        $AttachmentScan = $this->loadAttachmentScan();
+        $scanTypes = ['attachment', 'malware-sample'];
+        $scannedIds = [
+            AttachmentScan::TYPE_ATTRIBUTE => $this->Attribute->find('column', [
+                'conditions' => ['Attribute.event_id' => $id, 'Attribute.type' => $scanTypes],
+                'fields' => ['Attribute.id'],
+            ]),
+            AttachmentScan::TYPE_SHADOW_ATTRIBUTE => $this->ShadowAttribute->find('column', [
+                'conditions' => ['ShadowAttribute.event_id' => $id, 'ShadowAttribute.type' => $scanTypes],
+                'fields' => ['ShadowAttribute.id'],
+            ]),
+        ];
+
         $db = $this->getDataSource();
         $db->begin();
+        if (!empty($reportIds)) {
+            $this->EventReport->EventReportTag->deleteAll(['EventReportTag.event_report_id' => $reportIds], false);
+        }
+        foreach ($scannedIds as $type => $ids) {
+            if (!empty($ids)) {
+                $AttachmentScan->deleteAll(['AttachmentScan.type' => $type, 'AttachmentScan.attribute_id' => $ids], false);
+            }
+        }
+        ClassRegistry::init('FuzzyCorrelateSsdeep')->purge($id);
         $connection = $db->getConnection();
         foreach ($relations as $relation) {
             $query = $connection->prepare('DELETE FROM ' . $db->name($relation['table']) . ' WHERE ' . $db->name($relation['foreign_key']) . ' = :value');
@@ -1477,46 +2188,64 @@ class Event extends AppModel
     {
         $tempConditions = array();
         $tempConditions[] = array('Event.info LIKE' => $params['wildcard']);
-        $attributeParams = array('value1', 'value2', 'comment');
-        foreach ($attributeParams as $attributeParam) {
+        // One subquery for both value columns resolves the pattern once
+        $attributeConditions = array(
+            array('OR' => array(
+                'Attribute.value1 LIKE' => $params['wildcard'],
+                'Attribute.value2 LIKE' => $params['wildcard'],
+            )),
+            array('Attribute.comment LIKE' => $params['wildcard']),
+        );
+        foreach ($attributeConditions as $attributeCondition) {
             $subQueryOptions = array(
-                'conditions' => array('Attribute.' . $attributeParam . ' LIKE' => $params['wildcard']),
+                'conditions' => $this->visibleElementConditions($options['user'], 'Attribute', $attributeCondition),
                 'fields' => array('event_id')
             );
             $tempConditions[] = $this->subQueryGenerator($this->Attribute, $subQueryOptions, 'Event.id');
         }
-        $tagScopes = array('Event', 'Attribute');
-        $this->AttributeTag = ClassRegistry::init('AttributeTag');
-        $tagIds = $this->AttributeTag->Tag->find('column', array(
+        $tagIds = $this->EventTag->Tag->find('column', array(
             'recursive' => -1,
             'conditions' => array('Tag.name LIKE' => $params['wildcard']),
             'fields' => array('Tag.id')
         ));
         if (!empty($tagIds)) {
-            foreach ($tagScopes as $tagScope) {
-                $subQueryOptions = array(
-                    'conditions' => array(
-                        'tag_id' => $tagIds,
-                    ),
-                    'fields' => array('event_id')
-                );
-                $tempConditions[] = $this->subQueryGenerator($this->{$tagScope . 'Tag'}, $subQueryOptions, 'Event.id');
-            }
+            $subQueryOptions = array(
+                'conditions' => array(
+                    'tag_id' => $tagIds,
+                ),
+                'fields' => array('event_id')
+            );
+            $tempConditions[] = $this->subQueryGenerator($this->EventTag, $subQueryOptions, 'Event.id');
+            $tempConditions[] = $this->visibleAttributeTagSubquery($options['user'], $tagIds);
         }
         return $tempConditions;
     }
 
     public function set_filter_wildcard_attributes(&$params, $conditions, $options)
     {
+        return array_merge(
+            [['Event.info LIKE' => $params['wildcard']]],
+            $this->wildcardAttributeConditions($params['wildcard'])
+        );
+    }
+
+    /**
+     * The wildcard's conditions on the attribute itself: its value, its
+     * comment, and its own or its event's tags. Alternatives, to be OR'd.
+     *
+     * @param string $wildcard
+     * @return array
+     */
+    public function wildcardAttributeConditions($wildcard)
+    {
         $tempConditions = array();
-        $tempConditions[] = array('Event.info LIKE' => $params['wildcard']);
         $attributeParams = array('value1', 'value2', 'comment');
         foreach ($attributeParams as $attributeParam) {
-            $tempConditions[] = array('Attribute.' . $attributeParam . ' LIKE' => $params['wildcard']);
+            $tempConditions[] = array('Attribute.' . $attributeParam . ' LIKE' => $wildcard);
         }
         $tagIds = $this->Attribute->AttributeTag->Tag->find('column', array(
             'recursive' => -1,
-            'conditions' => array('Tag.name LIKE' => $params['wildcard']),
+            'conditions' => array('Tag.name LIKE' => $wildcard),
             'fields' => array('Tag.id')
         ));
         if (!empty($tagIds)) {
@@ -1542,18 +2271,23 @@ class Event extends AppModel
      * @param array $user
      * @param array $params
      * @param int $result_count
+     * @param array|null $complexConditions the compiled `query` tree, from restSearch() only
      * @return array Event IDs, when `include_attribute_count` is enabled, then it is Event ID => Attribute count
      */
-    public function filterEventIds($user, &$params = array(), &$result_count = 0)
+    public function filterEventIds($user, &$params = array(), &$result_count = 0, $complexConditions = null)
     {
         $conditions = $this->createEventConditions($user);
+        if ($complexConditions !== null) {
+            $conditions['AND'][] = $complexConditions;
+        }
         if (isset($params['wildcard'])) {
             $temp = array();
             $options = array(
                 'filter' => 'wildcard',
                 'scope' => 'Event',
                 'pop' => false,
-                'context' => 'Event'
+                'context' => 'Event',
+                'user' => $user
             );
             $conditions['AND'][] = array('OR' => $this->set_filter_wildcard($params, $temp, $options));
         } else {
@@ -1588,7 +2322,6 @@ class Event extends AppModel
                     'object_template_version' => array('function' => 'set_filter_object_template_version')
                 ),
                 'Attribute' => array(
-                    'value' => array('function' => 'set_filter_value'),
                     'category' => array('function' => 'set_filter_simple_attribute'),
                     'type' => array('function' => 'set_filter_type'),
                     'object_relation' => array('function' => 'set_filter_simple_attribute'),
@@ -1607,7 +2340,8 @@ class Event extends AppModel
                             'filter' => $param,
                             'scope' => $scope,
                             'pop' => !empty($simple_param_scoped[$param]['pop']),
-                            'context' => 'Event'
+                            'context' => 'Event',
+                            'user' => $user
                         );
                         if (!empty($simple_param_scoped[$param]['skip_neg'])) {
                             $options['skip_neg'] = true;
@@ -1619,22 +2353,48 @@ class Event extends AppModel
                             $temp = $this->{$simple_param_scoped[$param]['function']}($params, $temp, $options);
                             if (!empty($temp)) {
                                 $subQueryOptions = array(
-                                    'conditions' => $temp,
+                                    'conditions' => $this->visibleElementConditions($user, $this->{$scope}->alias, $temp),
                                     'fields' => array(
                                         'event_id'
                                     )
                                 );
-                                $subQuery = $this->subQueryGenerator($this->{$scope}, $subQueryOptions, 'Event.id');
-                                if ($param === 'value') {
-                                    $subQuery[0] = explode('WHERE', $subQuery[0]);
-                                    //$subQuery[0][0] .= ' USE INDEX (value1, value2) ';
-                                    $subQuery[0] = implode('WHERE', $subQuery[0]);
-                                }
-                                $conditions['AND'][] = $subQuery;
+                                $conditions['AND'][] = $this->subQueryGenerator($this->{$scope}, $subQueryOptions, 'Event.id');
                             }
                         }
                     }
                 }
+            }
+            if (isset($params['value']) && $params['value'] !== false) {
+                // Each reads the attributes in a subquery of its own, which a
+                // second one around it would run per event
+                $options = array(
+                    'filter' => 'value',
+                    'scope' => 'Attribute',
+                    'pop' => false,
+                    'context' => 'Event',
+                    'user' => $user
+                );
+                $conditions = $this->set_filter_value($params, $conditions, $options);
+            }
+            if (!empty($params['value_cidr'])) {
+                $options = array(
+                    'filter' => 'value_cidr',
+                    'scope' => 'Attribute',
+                    'pop' => false,
+                    'context' => 'Event',
+                    'user' => $user
+                );
+                $conditions = $this->set_filter_value_cidr($params, $conditions, $options);
+            }
+            if (!empty($params['value_search'])) {
+                $options = array(
+                    'filter' => 'value_search',
+                    'scope' => 'Attribute',
+                    'pop' => false,
+                    'context' => 'Event',
+                    'user' => $user
+                );
+                $conditions = $this->set_filter_value_search($params, $conditions, $options);
             }
         }
         $find_params = array(
@@ -1645,8 +2405,12 @@ class Event extends AppModel
             $find_params['order'] = $this->findOrder(
                 $params['order'],
                 'Event',
-                ['id', 'info', 'analysis', 'threat_level_id', 'distribution', 'timestamp', 'publish_timestamp']
+                self::REST_SEARCH_ORDER_FIELDS['Event']
             );
+            // id breaks ties, in the last key's direction, so pages neither overlap nor skip
+            if (!empty($find_params['order']) && !preg_grep('/^Event\.id /', $find_params['order'])) {
+                $find_params['order'][] = 'Event.id ' . explode(' ', end($find_params['order']))[1];
+            }
         }
         if (isset($params['limit'])) {
             // Get the count (but not the actual data) of results for paginators
@@ -1654,6 +2418,8 @@ class Event extends AppModel
             $find_params['limit'] = $params['limit'];
             if (isset($params['page'])) {
                 $find_params['page'] = $params['page'];
+            } else if ((int)$params['limit'] > 0 && isset($params['offset'])) {
+                $find_params['offset'] = $this->restSearchOffset($params, (int)$params['limit']);
             }
         }
         if (!empty($params['include_attribute_count'])) {
@@ -1706,8 +2472,228 @@ class Event extends AppModel
     }
 
     /**
+     * Move each attribute's is_galaxy tags into a ['Galaxy'] array (grouped by
+     * galaxy, each carrying its GalaxyCluster list) and strip them from ['AttributeTag'] —
+     * so the Overmind galaxy field renders the real galaxy name/icon
+     * inside the event-view attribute and object tabs instead of falling back to the tag-derived name.
+     *
+     * @param array $attributes flat attributes, each with an 'AttributeTag' list
+     * @param array $user
+     * @return array same attributes, with 'Galaxy' set and galaxy tags removed
+     */
+    private function attributeGalaxiesFromTags(array $attributes, array $user)
+    {
+        // Gather galaxy tags across all attributes for a single lookup.
+        $galaxyTags = [];
+        foreach ($attributes as $attr) {
+            foreach (($attr['AttributeTag'] ?? []) as $at) {
+                if (!empty($at['Tag']['is_galaxy'])) {
+                    $galaxyTags[$at['Tag']['id']] = $at['Tag']['name'];
+                }
+            }
+        }
+
+        $clustersByTagId = [];
+        if (!empty($galaxyTags)) {
+            $GalaxyCluster = ClassRegistry::init('GalaxyCluster');
+            $clusters = $GalaxyCluster->getClustersByTags(
+                $galaxyTags, $user, true, false
+            );
+            $clustersByTagId = array_column(
+                array_column($clusters, 'GalaxyCluster'),
+                null,
+                'tag_id'
+            );
+        }
+
+        foreach ($attributes as &$attr) {
+            $galaxies = [];
+            $remainingTags = [];
+            foreach (($attr['AttributeTag'] ?? []) as $at) {
+                $tagId = $at['Tag']['id'] ?? null;
+                if (empty($at['Tag']['is_galaxy'])
+                    || !isset($clustersByTagId[$tagId])
+                ) {
+                    $remainingTags[] = $at;
+                    continue;
+                }
+                $cluster = $clustersByTagId[$tagId];
+                $galaxyId = $cluster['Galaxy']['id'];
+                $cluster['local'] = $at['local'] ?? false;
+                $cluster['relationship_type'] = $at['relationship_type'] ?? null;
+                $cluster['attribute_tag_id'] = $at['id'] ?? null;
+                if (isset($galaxies[$galaxyId])) {
+                    unset($cluster['Galaxy']);
+                    $galaxies[$galaxyId]['GalaxyCluster'][] = $cluster;
+                } else {
+                    $galaxies[$galaxyId] = $cluster['Galaxy'];
+                    unset($cluster['Galaxy']);
+                    $galaxies[$galaxyId]['GalaxyCluster'] = [$cluster];
+                }
+            }
+            $attr['AttributeTag'] = $remainingTags;
+            $attr['Galaxy'] = array_values($galaxies);
+        }
+        unset($attr);
+
+        return $attributes;
+    }
+
+    /**
+     * Resolve the events that make up an extended / extending view.
+     *
+     * `extended` pulls in the events that extend the one being viewed (its
+     * children), `extending` pulls in the event it extends (its parent). Both
+     * may be on at once. The viewed event is always part of the set and always
+     * comes first, so callers that colour-code the origin land on a stable
+     * mapping.
+     *
+     * Only direct relatives are resolved — MISP's extension chain is not walked
+     * recursively, mirroring fetchEvent()'s own extended handling.
+     *
+     * @param array $user
+     * @param array $event     event with at least Event.id, Event.uuid and
+     *                         Event.extends_uuid
+     * @param bool|int[] $extended merge the events extending this one: all
+     *                         of them, or only the ids listed
+     * @param bool  $extending merge the event this one extends
+     * @return array [
+     *   'ids'    => int[] every event id in the view, viewed event first,
+     *   'events' => [id => [
+     *       'id', 'uuid', 'info', 'org_id', 'orgc_id', 'user_id',
+     *       'Orgc' => ['id', 'name'],
+     *       'role' => 'self'|'extension'|'extended',
+     *   ]],
+     * ]
+     */
+    public function getExtensionEventSet(
+        array $user,
+        array $event,
+        $extended = false,
+        $extending = false
+    ) {
+        $primaryId = (int)$event['Event']['id'];
+        $set = [
+            $primaryId => [
+                'id' => $primaryId,
+                'uuid' => $event['Event']['uuid'] ?? null,
+                'info' => $event['Event']['info'] ?? null,
+                'org_id' => $event['Event']['org_id'] ?? null,
+                'orgc_id' => $event['Event']['orgc_id'] ?? null,
+                'user_id' => $event['Event']['user_id'] ?? null,
+                'Orgc' => $event['Orgc'] ?? [],
+                'role' => 'self',
+            ],
+        ];
+
+        $lookups = [];
+        if ($extended && !empty($event['Event']['uuid'])) {
+            $lookups['extension'] = [
+                'Event.extends_uuid' => $event['Event']['uuid'],
+            ];
+            if (is_array($extended)) {
+                $lookups['extension']['Event.id'] = $extended;
+            }
+        }
+        if ($extending && !empty($event['Event']['extends_uuid'])) {
+            $lookups['extended'] = [
+                'Event.uuid' => $event['Event']['extends_uuid'],
+            ];
+        }
+
+        foreach ($lookups as $role => $conditions) {
+            $relatives = $this->fetchSimpleEvents(
+                $user,
+                ['conditions' => $conditions],
+                true
+            );
+            foreach ($relatives as $relative) {
+                $relativeId = (int)$relative['Event']['id'];
+                if (isset($set[$relativeId])) {
+                    continue;
+                }
+                $set[$relativeId] = [
+                    'id' => $relativeId,
+                    'uuid' => $relative['Event']['uuid'],
+                    'info' => $relative['Event']['info'],
+                    'org_id' => $relative['Event']['org_id'] ?? null,
+                    'orgc_id' => $relative['Event']['orgc_id'] ?? null,
+                    'user_id' => $relative['Event']['user_id'] ?? null,
+                    'Orgc' => $relative['Orgc'] ?? [],
+                    'role' => $role,
+                ];
+            }
+        }
+
+        return [
+            'ids' => array_keys($set),
+            'events' => $set,
+        ];
+    }
+
+    /**
+     * What in an event is shared more narrowly than the event itself: the
+     * standalone attributes and the objects whose distribution is one of
+     * DistributionLevel::narrowerThan() the event's, per level, among the rows
+     * $user can see.
+     *
+     * @param array $user
+     * @param array $event ['Event' => id, distribution]
+     * @return array ['Attribute' => [level => count], 'Object' => [...]]
+     */
+    public function distributionOutliers(array $user, array $event)
+    {
+        App::uses('DistributionLevel', 'Tools');
+        $narrower = DistributionLevel::narrowerThan($event['Event']['distribution']);
+        if (empty($narrower)) {
+            return ['Attribute' => [], 'Object' => []];
+        }
+        $eventId = (int)$event['Event']['id'];
+        $isSiteAdmin = !empty($user['Role']['perm_site_admin']);
+        $sgids = $isSiteAdmin ? [] : $this->SharingGroup->authorizedIds($user);
+        $result = [];
+        foreach (['Attribute' => $this->Attribute, 'Object' => $this->Object] as $alias => $model) {
+            $conditions = [
+                $alias . '.event_id' => $eventId,
+                $alias . '.deleted' => 0,
+                $alias . '.distribution' => $narrower,
+            ];
+            if ($alias === 'Attribute') {
+                $conditions['Attribute.object_id'] = 0;
+            }
+            if (!$isSiteAdmin) {
+                $conditions['AND'][0]['OR'] = [
+                    ['AND' => [
+                        $alias . '.distribution >' => 0,
+                        $alias . '.distribution !=' => 4,
+                    ]],
+                    ['AND' => [
+                        $alias . '.distribution' => 4,
+                        $alias . '.sharing_group_id' => $sgids,
+                    ]],
+                    $this->eventOwnerSubquery($alias) . ' = ' . (int)$user['org_id'],
+                ];
+            }
+            $rows = $model->find('all', [
+                'conditions' => $conditions,
+                'fields' => [$alias . '.distribution', 'COUNT(*) AS count'],
+                'group' => [$alias . '.distribution'],
+                'recursive' => -1,
+            ]);
+            $result[$alias] = [];
+            foreach ($rows as $row) {
+                $result[$alias][(int)$row[$alias]['distribution']] = (int)$row[0]['count'];
+            }
+            ksort($result[$alias]);
+        }
+        return $result;
+    }
+
+    /**
      * Fetch paginated standalone attributes (object_id=0)
-     * for a given event, with distribution-based ACL.
+     * for a given event, with distribution-based ACL. With
+     * `flatten`, the attributes of its objects too, each
+     * carrying ['Object' => ['id', 'name']].
      *
      * @param array $user
      * @param int   $eventId
@@ -1717,10 +2703,22 @@ class Event extends AppModel
      *   - sort (string, default 'timestamp')
      *   - direction (string, default 'desc')
      *   - deleted (int, 0=not-deleted, 1=both, 2=only-deleted)
+     *   - flatten (bool) object attributes as rows of their own
      *   - category (string|null)
      *   - type (string|null)
      *   - toIDS (int|null, 1=yes, 2=no)
-     *   - searchFor (string|null) value substring search
+     *   - correlation, feed, warning, analystData (int|null, 1=has related
+     *     events / feed hits / warninglist hits / analyst data, 2=has none)
+     *   - seen (int|null, 1=has a first or last seen date, 2=has neither)
+     *   - tags (string|string[]|null) exact tag names
+     *   - galaxy (string|null) galaxy type, any of its clusters
+     *   - org (string|null) creator org name of the event a row belongs to
+     *   - searchFor (string|null) substring search over value, uuid and
+     *     comment
+     *   - eventIds (int[]|null) extended / extending view: every event whose
+     *     attributes belong in the list. $eventId stays the primary one.
+     *   - focus (string|null) attribute uuid: without an explicit page, open
+     *     the page holding it
      * @return array ['Attribute' => [...], 'total' => int]
      */
     public function fetchPaginatedAttributes(
@@ -1739,15 +2737,30 @@ class Event extends AppModel
         $allowedSortFields = [
             'id', 'uuid', 'type', 'category', 'value',
             'to_ids', 'timestamp', 'distribution', 'comment',
-            'first_seen', 'last_seen',
+            'first_seen', 'last_seen', 'event_id',
         ];
         if (!in_array($sort, $allowedSortFields, true)) {
             $sort = 'timestamp';
         }
 
+        // In an extended / extending view the list spans every event merged
+        // into it. $eventId stays the primary one: enrichment (correlations,
+        // feed hits) is still resolved against the event you are looking at.
+        $eventIds = empty($options['eventIds'])
+            ? [(int)$eventId]
+            : array_values(array_unique(array_map(
+                'intval', (array)$options['eventIds']
+            )));
+
+        // Creator org: only tells rows apart in an extended view, where the
+        // merged events can come from different organisations.
+        if (!empty($options['org'])) {
+            $eventIds = $this->__eventIdsOfOrg($eventIds, $options['org']);
+        }
+
         // Base conditions
         $conditions = [
-            'Attribute.event_id' => $eventId,
+            'Attribute.event_id' => $eventIds,
         ];
         if (empty($options['flatten'])) {
             $conditions['Attribute.object_id'] = 0;
@@ -1762,6 +2775,17 @@ class Event extends AppModel
         } else {
             $conditions['Attribute.deleted'] = 0;
         }
+        if ($deleted !== 0 && !$user['Role']['perm_sync']) {
+            // soft-deleted data is only shown to the event owner, as in fetchEvent()
+            $ownDeleted = [
+                'Attribute.deleted' => 1,
+                $this->eventOwnerSubquery('Attribute') . ' = ' . (int)$user['org_id'],
+            ];
+            unset($conditions['Attribute.deleted']);
+            $conditions[] = $deleted === 1
+                ? ['OR' => ['Attribute.deleted' => 0, 'AND' => $ownDeleted]]
+                : $ownDeleted;
+        }
 
         // Optional filters
         if (!empty($options['category'])) {
@@ -1774,29 +2798,64 @@ class Event extends AppModel
             $conditions['Attribute.to_ids'] =
                 $options['toIDS'] == 2 ? 0 : 1;
         }
+        if (isset($options['distribution']) && $options['distribution'] !== '') {
+            $conditions['Attribute.distribution'] = (int)$options['distribution'];
+        }
         if (!empty($options['searchFor'])) {
-            $conditions['Attribute.value LIKE'] =
-                '%' . $options['searchFor'] . '%';
+            // Same reach as the classic event view's filter had: a value, a UUID
+            // or a comment, so a deep link onto one attribute resolves as
+            // well as free text does. Appended at the top level, not under
+            // 'AND' - the ACL block below writes $conditions['AND'][0]['OR']
+            // by index and would overwrite anything sitting there.
+            $needle = '%' . $options['searchFor'] . '%';
+            $conditions[] = ['OR' => [
+                'Attribute.value LIKE' => $needle,
+                'Attribute.uuid LIKE' => $needle,
+                'Attribute.comment LIKE' => $needle,
+            ]];
+        }
+
+        $analystData = (int)($options['analystData'] ?? 0);
+        if ($analystData === 1 || $analystData === 2) {
+            $conditions[] = $this->Attribute->analystDataCondition(
+                $user,
+                $analystData === 1
+            );
+        }
+        $narrower = (int)($options['narrower'] ?? 0);
+        if ($narrower === 1 || $narrower === 2) {
+            $conditions[] = $this->__narrowerAttributeCondition($eventId, $narrower === 1);
+        }
+        $seen = (int)($options['seen'] ?? 0);
+        if ($seen === 1 || $seen === 2) {
+            $conditions[] = $this->__seenCondition('Attribute', $seen === 1);
+        }
+        if (!empty($options['tags'])) {
+            $conditions[] = $this->Attribute->tagCondition(
+                $options['tags'], null, $eventIds
+            );
+        }
+        if (!empty($options['galaxy'])) {
+            $conditions[] = $this->Attribute->tagCondition(
+                null, $options['galaxy'], $eventIds
+            );
+        }
+
+        // Proposals filter. The toggle narrows the list down to what carries
+        // a pending proposal instead of merely flagging it, so an attribute
+        // without one drops out. Standalone "new attribute" proposals have no
+        // attribute to match and are added as rows by __attachProposals().
+        if (!empty($options['proposal'])) {
+            $proposedIds = $this->proposedAttributeIds($eventIds);
+            $conditions['Attribute.id'] =
+                empty($proposedIds) ? [-1] : $proposedIds;
         }
 
         // Distribution-based ACL for non-site-admins
         $isSiteAdmin = $user['Role']['perm_site_admin'];
         if (!$isSiteAdmin) {
             $sgids = $this->SharingGroup->authorizedIds($user);
-            $attributeCondSelect =
-                '(SELECT events.org_id FROM events'
-                . ' WHERE events.id = Attribute.event_id)';
-            if (!$this->isMysql()) {
-                $schema = $this->getDataSource()
-                    ->config['schema'];
-                $attributeCondSelect = sprintf(
-                    '(SELECT "%s"."events"."org_id"'
-                    . ' FROM "%s"."events"'
-                    . ' WHERE "%s"."events"."id"'
-                    . ' = "Attribute"."event_id")',
-                    $schema, $schema, $schema
-                );
-            }
+            $attributeCondSelect = $this->eventOwnerSubquery('Attribute');
             $conditions['AND'][0]['OR'] = [
                 ['AND' => [
                     'Attribute.distribution >' => 0,
@@ -1806,8 +2865,72 @@ class Event extends AppModel
                     'Attribute.distribution' => 4,
                     'Attribute.sharing_group_id' => $sgids,
                 ]],
-                $attributeCondSelect => $user['org_id'],
+                $attributeCondSelect . ' = ' . (int)$user['org_id'],
             ];
+            if (!empty($options['flatten'])) {
+                // object attributes are only in the list when flattening, and
+                // they still have to pass the object's own distribution ACL
+                $objectCondSelect = $this->eventOwnerSubquery('Object');
+                $objectAcl = $this->subQueryGenerator(
+                    $this->Object,
+                    [
+                        'fields' => ['Object.id'],
+                        'recursive' => -1,
+                        'conditions' => [
+                            'Object.event_id' => $eventIds,
+                            'OR' => [
+                                ['AND' => [
+                                    'Object.distribution >' => 0,
+                                    'Object.distribution !=' => 4,
+                                ]],
+                                ['AND' => [
+                                    'Object.distribution' => 4,
+                                    'Object.sharing_group_id' => $sgids,
+                                ]],
+                                $objectCondSelect . ' = ' . (int)$user['org_id'],
+                            ],
+                        ],
+                    ],
+                    'Attribute.object_id'
+                );
+                $conditions['AND'][] = [
+                    'OR' => [
+                        'Attribute.object_id' => 0,
+                        $objectAcl[0],
+                    ],
+                ];
+            }
+        }
+
+        // One resolve for the count, the page and the warninglist hits
+        $conditions = $this->Attribute->loadAttributeValue()->rewriteConditions(
+            $conditions, $this->Attribute->alias
+        );
+
+        // Warninglist filter. Kept last so the hit set is resolved against the
+        // fully built (and ACL-restricted) condition set.
+        if (!empty($options['warninglist'])) {
+            $conditions['Attribute.id'] =
+                $this->__attributeIdsMatchingWarninglist(
+                    $conditions,
+                    (int)$options['warninglist']
+                );
+        }
+
+        // Yes/no filters on what __enrichAttributes() computes (1 = has, 2 =
+        // has not). Same reason as above for resolving them last.
+        $hitFilters = [];
+        foreach (['warning', 'feed', 'correlation'] as $hitKey) {
+            $hitValue = (int)($options[$hitKey] ?? 0);
+            if ($hitValue === 1 || $hitValue === 2) {
+                $hitFilters[$hitKey] = $hitValue === 1;
+            }
+        }
+        if (!empty($hitFilters)) {
+            $conditions['Attribute.id'] =
+                $this->__attributeIdsMatchingHits(
+                    $user, $eventId, $conditions, $hitFilters
+                );
         }
 
         $fields = [
@@ -1826,6 +2949,8 @@ class Event extends AppModel
             'Attribute.disable_correlation',
             'Attribute.first_seen',
             'Attribute.last_seen',
+            'Attribute.object_id',
+            'Attribute.object_relation',
         ];
 
         // Count total (for pagination metadata)
@@ -1834,12 +2959,38 @@ class Event extends AppModel
             'recursive' => -1,
         ]);
 
+        // Standalone proposals are rows of their own, so they belong in the
+        // total: without them a page holding nothing else reports an empty
+        // list while __attachProposals() is about to render them.
+        if (!empty($options['proposal'])) {
+            $total += $this->ShadowAttribute->find('count', [
+                'conditions' => $this->__newProposalConditions(
+                    $eventIds, $options
+                ),
+                'recursive' => -1,
+            ]);
+        }
+
+        // A deep link onto one attribute opens the page holding it. The value
+        // column is not one the lookup below can compare on.
+        if (!empty($options['focus']) && empty($options['page']) && $sort !== 'value') {
+            $page = $this->__pageHolding(
+                $this->Attribute, $conditions, ['Attribute.uuid' => $options['focus']],
+                $sort, $direction, $limit
+            ) ?? $page;
+        }
+
         // Fetch page
         $attributes = $this->Attribute->find('all', [
             'conditions' => $conditions,
             'fields' => $fields,
             'recursive' => -1,
-            'order' => ['Attribute.' . $sort => $direction],
+            // The id as a tiebreaker: attributes saved in the same second
+            // share a timestamp, and without it PostgreSQL returns them in
+            // whatever physical order they happen to have - which changes
+            // when a row is updated - where MySQL happens to keep insertion
+            // order. Callers and tests read attributes[0] as "the first one".
+            'order' => ['Attribute.' . $sort => $direction, 'Attribute.id' => 'ASC'],
             'limit' => $limit,
             'offset' => ($page - 1) * $limit,
         ]);
@@ -1848,6 +2999,28 @@ class Event extends AppModel
         $flat = [];
         foreach ($attributes as $a) {
             $flat[] = $a['Attribute'];
+        }
+
+        // A row from an object names it
+        $objectIds = array_unique(array_filter(array_map(
+            'intval', array_column($flat, 'object_id')
+        )));
+        if (!empty($objectIds)) {
+            $objectNames = $this->Object->find('list', [
+                'conditions' => ['Object.id' => array_values($objectIds)],
+                'fields' => ['Object.id', 'Object.name'],
+                'recursive' => -1,
+            ]);
+            foreach ($flat as &$attribute) {
+                $objectId = (int)$attribute['object_id'];
+                if (isset($objectNames[$objectId])) {
+                    $attribute['Object'] = [
+                        'id' => $objectId,
+                        'name' => $objectNames[$objectId],
+                    ];
+                }
+            }
+            unset($attribute);
         }
 
         // Bulk-load tags for fetched attributes
@@ -1906,6 +3079,9 @@ class Event extends AppModel
             unset($attribute);
         }
 
+        // Move is_galaxy tags into an ['Galaxy'] array.
+        $flat = $this->attributeGalaxiesFromTags($flat, $user);
+
         // Attach SharingGroup names for distribution==4
         $sgIdsNeeded = [];
         foreach ($flat as $attribute) {
@@ -1945,17 +3121,812 @@ class Event extends AppModel
         }
 
         $enriched = $this->__enrichAttributes(
-            $flat, $user, $eventId
+            $flat, $user, $eventId, $eventIds
         );
+        $attributesOut = $enriched['attributes'];
+
+        // Proposals (shadow attributes): when requested, attach pending
+        // proposed edits/deletions inline on their target attribute and
+        // surface standalone "new attribute" proposals as their own rows.
+        // Done after enrichment so proposals don't pick up attribute-id
+        // based correlations / sightings.
+        if (!empty($options['proposal'])) {
+            $attributesOut = $this->__attachProposals(
+                $attributesOut, $eventIds, $page, $options
+            );
+        }
 
         return [
-            'Attribute' => $enriched['attributes'],
+            'Attribute' => $attributesOut,
             'total' => (int)$total,
             'page' => $page,
             'limit' => $limit,
             'sightings_csv' =>
                 $enriched['sightings_csv'],
         ];
+    }
+
+    /**
+     * Ids of the attributes of $eventIds that carry a pending proposal, i.e.
+     * a proposed edit or deletion (ShadowAttribute.old_id = attribute id).
+     *
+     * Standalone "new attribute" proposals (old_id = 0) target no attribute
+     * and are deliberately left out.
+     *
+     * @param array $eventIds
+     * @return array Attribute ids, empty when the events hold no proposal
+     */
+    public function proposedAttributeIds(array $eventIds)
+    {
+        return $this->ShadowAttribute->find('column', [
+            'fields' => ['ShadowAttribute.old_id'],
+            'conditions' => [
+                'ShadowAttribute.event_id' => $eventIds,
+                'ShadowAttribute.deleted' => 0,
+                'ShadowAttribute.old_id !=' => 0,
+            ],
+            'unique' => true,
+        ]);
+    }
+
+    /**
+     * Ids of the objects of $eventIds holding at least one attribute with a
+     * pending proposal — what the objects index shows while its Proposals
+     * filter is on.
+     *
+     * $attrDeleted is the deleted scope of the attributes the index is about
+     * to render. Passing it keeps the selection honest: a proposal on a
+     * soft-deleted attribute must not pull in an object whose card will then
+     * show no proposal at all, because that attribute is filtered out of it.
+     *
+     * @param array $eventIds
+     * @param array $attrDeleted condition on Attribute.deleted
+     * @return array Object ids, empty when there is none
+     */
+    public function objectIdsWithProposals(
+        array $eventIds,
+        array $attrDeleted = ['Attribute.deleted' => 0]
+    ) {
+        $proposedIds = $this->proposedAttributeIds($eventIds);
+        if (empty($proposedIds)) {
+            return [];
+        }
+        return $this->Attribute->find('column', [
+            'fields' => ['Attribute.object_id'],
+            'conditions' => [
+                'Attribute.event_id' => $eventIds,
+                'Attribute.id' => $proposedIds,
+                'Attribute.object_id !=' => 0,
+                $attrDeleted,
+            ],
+            'unique' => true,
+        ]);
+    }
+
+    /**
+     * The events of $eventIds whose soft-deleted rows $user may see: the ones
+     * its organisation owns, or all of them for a sync user, as fetchEvent().
+     *
+     * @param array $user
+     * @param array $eventIds
+     * @return array Event ids
+     */
+    public function eventIdsShowingDeleted(array $user, array $eventIds)
+    {
+        if ($user['Role']['perm_sync']) {
+            return $eventIds;
+        }
+        return $this->find('column', [
+            'fields' => ['Event.id'],
+            'conditions' => [
+                'Event.id' => $eventIds,
+                'Event.org_id' => $user['org_id'],
+            ],
+        ]);
+    }
+
+    /**
+     * Ids of the objects of $eventIds holding at least one soft-deleted
+     * attribute. The objects index needs them on top of the soft-deleted
+     * objects themselves: a deleted attribute of a live object would
+     * otherwise have nowhere left to show while the Deleted filter is on.
+     *
+     * @param array $eventIds
+     * @return array Object ids, empty when there is none
+     */
+    public function objectIdsWithDeletedAttributes(array $eventIds)
+    {
+        return $this->Attribute->find('column', [
+            'fields' => ['Attribute.object_id'],
+            'conditions' => [
+                'Attribute.event_id' => $eventIds,
+                'Attribute.object_id !=' => 0,
+                'Attribute.deleted' => 1,
+            ],
+            'unique' => true,
+        ]);
+    }
+
+    /**
+     * Ids of the attributes selected by $conditions that a given warninglist
+     * flags.
+     *
+     * Warninglist matching cannot be expressed in SQL (lists are cidr / regex
+     * / substring / hostname matchers evaluated in PHP), so the candidate set
+     * is resolved first and the caller narrows its query down to the ids
+     * returned here.
+     *
+     * @param array $conditions Attribute conditions of the caller's query
+     * @param int $warninglistId
+     * @return array Attribute ids; [-1] when nothing matches, so that the
+     *               caller's query comes back empty rather than unfiltered
+     */
+    private function __attributeIdsMatchingWarninglist(
+        array $conditions,
+        $warninglistId
+    ) {
+        $candidates = $this->Attribute->find('all', [
+            'conditions' => $conditions,
+            'fields' => [
+                'Attribute.id',
+                'Attribute.type',
+                'Attribute.value',
+                'Attribute.to_ids',
+            ],
+            'recursive' => -1,
+        ]);
+        if (empty($candidates)) {
+            return [-1];
+        }
+
+        $flat = [];
+        foreach ($candidates as $candidate) {
+            $flat[] = $candidate['Attribute'];
+        }
+
+        if (!isset($this->Warninglist)) {
+            $this->Warninglist = ClassRegistry::init('Warninglist');
+        }
+        $this->Warninglist->attachWarninglistToAttributes($flat);
+
+        $ids = [];
+        foreach ($flat as $attribute) {
+            if (empty($attribute['warnings'])) {
+                continue;
+            }
+            foreach ($attribute['warnings'] as $warning) {
+                if ((int)$warning['warninglist_id'] === $warninglistId) {
+                    $ids[] = $attribute['id'];
+                    break;
+                }
+            }
+        }
+
+        return empty($ids) ? [-1] : $ids;
+    }
+
+    /**
+     * Ids of the attributes selected by $conditions whose warninglist, feed
+     * and correlation hits match $wanted, a map of 'warning' / 'feed' /
+     * 'correlation' => whether the attribute must have one.
+     *
+     * @param array $user
+     * @param int $eventId primary event, the one correlations are seen from
+     * @param array $conditions Attribute conditions of the caller's query
+     * @param array $wanted
+     * @return array Attribute ids; [-1] when nothing matches
+     */
+    private function __attributeIdsMatchingHits(
+        array $user,
+        $eventId,
+        array $conditions,
+        array $wanted
+    ) {
+        $ids = [];
+        $this->__scanAttributeHits(
+            $user, $eventId, $conditions, array_keys($wanted),
+            function (array $attribute, array $hits) use ($wanted, &$ids) {
+                foreach ($wanted as $key => $mustHave) {
+                    if ($hits[$key] !== $mustHave) {
+                        return;
+                    }
+                }
+                $ids[] = $attribute['id'];
+            }
+        );
+        return empty($ids) ? [-1] : $ids;
+    }
+
+    /**
+     * Ids of the objects holding at least one attribute selected by
+     * $conditions with a warninglist, feed or correlation hit, per kind.
+     *
+     * @param array $user
+     * @param int $eventId primary event, the one correlations are seen from
+     * @param array $conditions Attribute conditions
+     * @param array $keys among 'warning', 'feed', 'correlation'
+     * @return array key => object ids
+     */
+    private function __objectIdsWithHits(
+        array $user,
+        $eventId,
+        array $conditions,
+        array $keys
+    ) {
+        $objectIds = array_fill_keys($keys, []);
+        $this->__scanAttributeHits(
+            $user, $eventId, $conditions, $keys,
+            function (array $attribute, array $hits) use ($keys, &$objectIds) {
+                foreach ($keys as $key) {
+                    if ($hits[$key]) {
+                        $objectIds[$key][$attribute['object_id']] = true;
+                    }
+                }
+            }
+        );
+        return array_map('array_keys', $objectIds);
+    }
+
+    /**
+     * Walk the attributes selected by $conditions and hand each one, with its
+     * warninglist / feed / correlation hits for the asked $keys, to $onRow.
+     *
+     * Like __attributeIdsMatchingWarninglist(), the hits are computed in PHP
+     * (warninglists, the redis feed cache, the correlation ACL), so the
+     * candidates are walked in id-ordered batches to keep memory bounded on a
+     * very large event.
+     *
+     * @param array $user
+     * @param int $eventId primary event, the one correlations are seen from
+     * @param array $conditions Attribute conditions
+     * @param array $keys among 'warning', 'feed', 'correlation'
+     * @param callable $onRow function (array $attribute, array $hits)
+     * @return void
+     */
+    private function __scanAttributeHits(
+        array $user,
+        $eventId,
+        array $conditions,
+        array $keys,
+        callable $onRow
+    ) {
+        $keys = array_flip($keys);
+        if (isset($keys['warning']) && !isset($this->Warninglist)) {
+            $this->Warninglist = ClassRegistry::init('Warninglist');
+        }
+        $sgids = isset($keys['correlation'])
+            ? $this->SharingGroup->authorizedIds($user)
+            : [];
+
+        $lastId = 0;
+        do {
+            $batchConditions = $conditions;
+            $batchConditions['Attribute.id >'] = $lastId;
+            $batch = $this->Attribute->find('all', [
+                'conditions' => $batchConditions,
+                'fields' => [
+                    'Attribute.id',
+                    'Attribute.object_id',
+                    'Attribute.type',
+                    'Attribute.value',
+                    'Attribute.to_ids',
+                    'Attribute.disable_correlation',
+                ],
+                'order' => ['Attribute.id' => 'ASC'],
+                'limit' => 5000,
+                'recursive' => -1,
+            ]);
+            if (empty($batch)) {
+                break;
+            }
+            $flat = array_column($batch, 'Attribute');
+            unset($batch);
+            $lastId = (int)end($flat)['id'];
+
+            if (isset($keys['warning'])) {
+                $this->Warninglist->attachWarninglistToAttributes($flat);
+            }
+            if (isset($keys['feed'])) {
+                $flat = $this->__attachFeedAndServerHits(
+                    $flat, $user, $eventId
+                );
+            }
+            $correlations = isset($keys['correlation'])
+                ? $this->Attribute->Correlation->getAttributeCorrelations(
+                    $user, $eventId, $sgids, array_column($flat, 'id')
+                )
+                : [];
+
+            foreach ($flat as $attribute) {
+                $onRow($attribute, [
+                    'warning' => !empty($attribute['warnings']),
+                    'feed' => !empty($attribute['Feed'])
+                        || !empty($attribute['Server'])
+                        || !empty($attribute['FeedHit']),
+                    'correlation' => !empty($correlations[$attribute['id']]),
+                ]);
+            }
+        } while (count($flat) === 5000);
+    }
+
+    /**
+     * The events of $eventIds created by the organisation named $orgName.
+     *
+     * @param array $eventIds
+     * @param string $orgName
+     * @return array event ids; [-1] when none
+     */
+    private function __eventIdsOfOrg(array $eventIds, $orgName)
+    {
+        return $this->find('column', [
+            'fields' => ['Event.id'],
+            'conditions' => [
+                'Event.id' => $eventIds,
+                'Orgc.name' => $orgName,
+            ],
+            'joins' => [[
+                'table' => 'organisations',
+                'alias' => 'Orgc',
+                'type' => 'INNER',
+                'conditions' => ['Orgc.id = Event.orgc_id'],
+            ]],
+        ]) ?: [-1];
+    }
+
+    /**
+     * Conditions selecting the standalone "new attribute" proposals of an
+     * event view (ShadowAttribute.old_id = 0), narrowed by the same column
+     * filters as the attribute list itself.
+     *
+     * Shared by the pagination total and __attachProposals() so the rows that
+     * get rendered are exactly the rows that were counted.
+     *
+     * @param array $eventIds
+     * @param array $options viewAttributes filters (category/type/searchFor)
+     * @return array
+     */
+    private function __newProposalConditions(array $eventIds, array $options)
+    {
+        $conditions = [
+            'ShadowAttribute.event_id' => $eventIds,
+            'ShadowAttribute.old_id' => 0,
+            'ShadowAttribute.deleted' => 0,
+        ];
+        // A standalone proposal proposes a *new* attribute, so it is not part
+        // of what the deleted-only filter asks for. Selecting nothing here
+        // keeps the total and the rendered rows in step either way.
+        if ((int)($options['deleted'] ?? 0) === 2) {
+            $conditions['ShadowAttribute.id'] = -1;
+        }
+        if (!empty($options['category'])) {
+            $conditions['ShadowAttribute.category'] = $options['category'];
+        }
+        if (!empty($options['type'])) {
+            $conditions['ShadowAttribute.type'] = $options['type'];
+        }
+        if (isset($options['toIDS']) && $options['toIDS'] != 0) {
+            $conditions['ShadowAttribute.to_ids'] =
+                $options['toIDS'] == 2 ? 0 : 1;
+        }
+        // A proposal carries no tag, hit or analyst data of its own, so a
+        // filter asking for one leaves it out.
+        $requiresSomething = !empty($options['tags'])
+            || !empty($options['galaxy']);
+        foreach (['correlation', 'feed', 'warning', 'analystData'] as $key) {
+            if ((int)($options[$key] ?? 0) === 1) {
+                $requiresSomething = true;
+            }
+        }
+        if ($requiresSomething) {
+            $conditions['ShadowAttribute.id'] = -1;
+        }
+        $seen = (int)($options['seen'] ?? 0);
+        if ($seen === 1 || $seen === 2) {
+            $conditions[] = $this->__seenCondition('ShadowAttribute', $seen === 1);
+        }
+        if (!empty($options['searchFor'])) {
+            $needle = '%' . $options['searchFor'] . '%';
+            $conditions[] = ['OR' => [
+                'ShadowAttribute.value1 LIKE' => $needle,
+                'ShadowAttribute.uuid LIKE' => $needle,
+                'ShadowAttribute.comment LIKE' => $needle,
+            ]];
+        }
+        return $conditions;
+    }
+
+    /**
+     * Attach pending proposals to a page of attributes for the event view.
+     *
+     * - Proposed edits / deletions (ShadowAttribute.old_id = attribute id)
+     *   are attached inline on their target attribute as ['ShadowAttribute'].
+     * - Standalone "new attribute" proposals (ShadowAttribute.old_id = 0) are
+     *   normalised into attribute-shaped rows (flagged is_proposal) and
+     *   prepended to the list. They are only surfaced on page 1 so they are
+     *   not duplicated across pagination.
+     *
+     * @param array $attributes Enriched, flat attribute rows for the page
+     * @param int|string $eventId
+     * @param int $page Current page number
+     * @param array $options viewAttributes filters (category/type/searchFor)
+     * @return array
+     */
+    /**
+     * @param array $attributes
+     * @param array $eventIds every event in the (possibly extended) view
+     * @param int   $page
+     * @param array $options
+     * @return array
+     */
+    private function __attachProposals(array $attributes, array $eventIds, $page, array $options)
+    {
+        // Pending proposed edits / deletions for attributes on this page.
+        $attrIds = array_column($attributes, 'id');
+        $editsByAttr = [];
+        if (!empty($attrIds)) {
+            $edits = $this->ShadowAttribute->find('all', [
+                'conditions' => [
+                    'ShadowAttribute.old_id' => $attrIds,
+                    'ShadowAttribute.event_id' => $eventIds,
+                    'ShadowAttribute.deleted' => 0,
+                ],
+                'recursive' => -1,
+            ]);
+            foreach ($edits as $e) {
+                $editsByAttr[$e['ShadowAttribute']['old_id']][] = $e['ShadowAttribute'];
+            }
+        }
+
+        // Standalone proposed-new attributes (old_id = 0), first page only.
+        $newProposals = [];
+        if ((int)$page === 1) {
+            $newProposals = $this->ShadowAttribute->find('all', [
+                'conditions' => $this->__newProposalConditions(
+                    $eventIds, $options
+                ),
+                'recursive' => -1,
+                'order' => ['ShadowAttribute.timestamp DESC'],
+            ]);
+        }
+
+        if (empty($editsByAttr) && empty($newProposals)) {
+            return $attributes;
+        }
+
+        // Resolve proposer org names for everything we are about to render.
+        $orgIds = [];
+        foreach ($editsByAttr as $list) {
+            foreach ($list as $sa) {
+                $orgIds[$sa['org_id']] = true;
+            }
+        }
+        foreach ($newProposals as $p) {
+            $orgIds[$p['ShadowAttribute']['org_id']] = true;
+        }
+        $orgNames = [];
+        if (!empty($orgIds)) {
+            $orgModel = ClassRegistry::init('Organisation');
+            $orgNames = $orgModel->find('list', [
+                'conditions' => ['Organisation.id' => array_keys($orgIds)],
+                'fields' => ['Organisation.id', 'Organisation.name'],
+                'recursive' => -1,
+            ]);
+        }
+
+        $decorate = function ($sa) use ($orgNames) {
+            $sa['org_name'] = $orgNames[$sa['org_id']] ?? $sa['org_id'];
+            return $sa;
+        };
+
+        // Attach inline edit / delete proposals.
+        foreach ($attributes as &$attr) {
+            if (!empty($editsByAttr[$attr['id']])) {
+                $attr['ShadowAttribute'] = array_map($decorate, $editsByAttr[$attr['id']]);
+            }
+        }
+        unset($attr);
+
+        // Prepend standalone proposed-new attribute rows.
+        $rows = [];
+        foreach ($newProposals as $p) {
+            $sa = $decorate($p['ShadowAttribute']);
+            $rows[] = [
+                'id' => $sa['id'],
+                'event_id' => $sa['event_id'],
+                'category' => $sa['category'],
+                'type' => $sa['type'],
+                'value' => $sa['value'],
+                'to_ids' => $sa['to_ids'],
+                'uuid' => $sa['uuid'],
+                'comment' => $sa['comment'],
+                'timestamp' => $sa['timestamp'],
+                'first_seen' => $sa['first_seen'] ?? null,
+                'last_seen' => $sa['last_seen'] ?? null,
+                'deleted' => 0,
+                'disable_correlation' => 0,
+                'AttributeTag' => [],
+                'ShadowAttribute' => [],
+                'RelatedAttribute' => [],
+                'Sighting' => [],
+                'is_proposal' => true,
+                'proposal_id' => $sa['id'],
+                'proposal_type' => 'new',
+                'proposal_org_id' => $sa['org_id'],
+                'proposal_org_name' => $sa['org_name'],
+            ];
+        }
+
+        return array_merge($rows, $attributes);
+    }
+
+    /**
+     * Object conditions for the attribute filters of the objects index.
+     *
+     * category / type / tags / galaxy must all hold for one same attribute.
+     * The yes/no filters ask whether any attribute of the object has the
+     * property, so "No" keeps an object none of whose attributes has it.
+     *
+     * @param array $user
+     * @param int $eventId primary event, the one correlations are seen from
+     * @param array $eventIds
+     * @param array $attrScope conditions on the attributes an object shows
+     * @param array $options fetchPaginatedObjects() options
+     * @return array conditions to add to the object query
+     */
+    /**
+     * @param int $eventId
+     * @return int[] the event's distribution and sharing group id
+     */
+    private function __eventDistribution($eventId)
+    {
+        $event = $this->find('first', [
+            'conditions' => ['Event.id' => $eventId],
+            'fields' => ['Event.distribution', 'Event.sharing_group_id'],
+            'recursive' => -1,
+        ]);
+        return [
+            (int)($event['Event']['distribution'] ?? 0),
+            (int)($event['Event']['sharing_group_id'] ?? 0),
+        ];
+    }
+
+    /**
+     * Conditions on an element's own distribution that share it more
+     * narrowly than its event, as EventOverviewTool::isNarrower() counts
+     * them; null when the event leaves nothing narrower.
+     *
+     * @param string $alias Attribute or Object
+     * @param int $eventDist
+     * @param int $eventSg
+     * @return array|null
+     */
+    private function __narrowerThanEvent($alias, $eventDist, $eventSg)
+    {
+        if ($eventDist === 0) {
+            return null;
+        }
+        if ($eventDist === 4) {
+            return ['OR' => [
+                $alias . '.distribution' => 0,
+                'AND' => [
+                    $alias . '.distribution' => 4,
+                    $alias . '.sharing_group_id !=' => $eventSg,
+                ],
+            ]];
+        }
+        return [$alias . '.distribution' => array_merge(range(0, $eventDist - 1), [4])];
+    }
+
+    /**
+     * Attributes shared more narrowly than their event: by their own
+     * distribution, or by inheriting it from a narrower object.
+     *
+     * @param int $eventId
+     * @param bool $wanted false for the complement
+     * @return array|string
+     */
+    private function __narrowerAttributeCondition($eventId, $wanted)
+    {
+        list($eventDist, $eventSg) = $this->__eventDistribution($eventId);
+        $own = $this->__narrowerThanEvent('Attribute', $eventDist, $eventSg);
+        if ($own === null) {
+            return $wanted ? '1 = 0' : '1 = 1';
+        }
+        $inNarrowerObject = $this->subQueryGenerator(
+            $this->Object,
+            [
+                'fields' => ['Object.id'],
+                'conditions' => $this->__narrowerThanEvent('Object', $eventDist, $eventSg),
+            ],
+            'Attribute.object_id'
+        )[0];
+        $match = ['OR' => [
+            $own,
+            ['AND' => ['Attribute.distribution' => 5, $inNarrowerObject]],
+        ]];
+        return $wanted ? $match : ['NOT' => $match];
+    }
+
+    /**
+     * A row carrying a first or a last seen date or, $dated false, neither.
+     */
+    private function __seenCondition($alias, $dated)
+    {
+        $either = ['OR' => [
+            $alias . '.first_seen IS NOT NULL',
+            $alias . '.last_seen IS NOT NULL',
+        ]];
+        return $dated ? $either : ['NOT' => $either];
+    }
+
+    private function __objectAttributeFilterConditions(
+        array $user,
+        $eventId,
+        array $eventIds,
+        array $attrScope,
+        array $options
+    ) {
+        $holding = function (array $attrConditions, $negate = false) {
+            return $this->subQueryGenerator(
+                $this->Attribute,
+                [
+                    'fields' => ['Attribute.object_id'],
+                    'conditions' => $attrConditions,
+                ],
+                'Object.id',
+                $negate
+            )[0];
+        };
+        $conditions = [];
+
+        $matching = $attrScope;
+        foreach (['category', 'type'] as $key) {
+            if (!empty($options[$key])) {
+                $matching['Attribute.' . $key] = $options[$key];
+            }
+        }
+        if (!empty($options['tags'])) {
+            $matching[] = $this->Attribute->tagCondition(
+                $options['tags'], null, $eventIds
+            );
+        }
+        if (!empty($options['galaxy'])) {
+            $matching[] = $this->Attribute->tagCondition(
+                null, $options['galaxy'], $eventIds
+            );
+        }
+        if ($matching !== $attrScope) {
+            $conditions[] = $holding($matching);
+        }
+
+        $yesNo = function ($key) use ($options) {
+            $value = (int)($options[$key] ?? 0);
+            return ($value === 1 || $value === 2) ? $value === 1 : null;
+        };
+
+        $toIds = $yesNo('toIDS');
+        if ($toIds !== null) {
+            $conditions[] = $holding(
+                $attrScope + ['Attribute.to_ids' => 1],
+                !$toIds
+            );
+        }
+
+        $narrower = $yesNo('narrower');
+        if ($narrower !== null) {
+            list($eventDist, $eventSg) = $this->__eventDistribution($eventId);
+            $objectOwn = $this->__narrowerThanEvent('Object', $eventDist, $eventSg);
+            if ($objectOwn === null) {
+                $conditions[] = $narrower ? '1 = 0' : '1 = 1';
+            } else {
+                $narrowerAttributes = $attrScope;
+                $narrowerAttributes[] = $this->__narrowerThanEvent('Attribute', $eventDist, $eventSg);
+                $match = ['OR' => [$objectOwn, $holding($narrowerAttributes)]];
+                $conditions[] = $narrower ? $match : ['NOT' => $match];
+            }
+        }
+
+        // Dated as the Timeline tab dates an object: by its own seen dates or
+        // by any of the attributes it shows.
+        $seen = $yesNo('seen');
+        if ($seen !== null) {
+            // A correlated scalar subquery rather than IN (...), which the
+            // optimiser materialises over the whole attributes table: this
+            // stays one object_id lookup per object of the event.
+            $datedAttributes = $attrScope;
+            $datedAttributes[] = 'Attribute.object_id = Object.id';
+            $datedAttributes[] = $this->__seenCondition('Attribute', true);
+            $holdsDated = '(' . $this->getDataSource()->buildStatement([
+                'fields' => ['1'],
+                'table' => $this->Attribute->table,
+                'alias' => 'Attribute',
+                'conditions' => $datedAttributes,
+                'limit' => 1,
+                'offset' => null,
+                'joins' => [],
+                'order' => null,
+                'group' => null,
+            ], $this->Attribute) . ') IS NOT NULL';
+            $match = ['OR' => [
+                $this->__seenCondition('Object', true),
+                $holdsDated,
+            ]];
+            $conditions[] = $seen ? $match : ['NOT' => $match];
+        }
+
+        $analystData = $yesNo('analystData');
+        if ($analystData !== null) {
+            $ownData = $this->Attribute->analystDataCondition(
+                $user, $analystData, 'Object', 'Object.uuid'
+            );
+            $attrScopeWithData = $attrScope;
+            $attrScopeWithData[] = $this->Attribute->analystDataCondition(
+                $user, true
+            );
+            $attributesData = $holding($attrScopeWithData, !$analystData);
+            $conditions[] = '(' . $ownData
+                . ($analystData ? ' OR ' : ' AND ')
+                . $attributesData . ')';
+        }
+
+        $hitWanted = [];
+        foreach (['warning', 'feed', 'correlation'] as $key) {
+            if ($yesNo($key) !== null) {
+                $hitWanted[$key] = $yesNo($key);
+            }
+        }
+        if (!empty($hitWanted)) {
+            $withHits = $this->__objectIdsWithHits(
+                $user, $eventId, $attrScope, array_keys($hitWanted)
+            );
+            foreach ($hitWanted as $key => $mustHave) {
+                if ($mustHave) {
+                    $conditions[] = ['Object.id' => $withHits[$key] ?: [-1]];
+                } elseif (!empty($withHits[$key])) {
+                    $conditions[] = ['NOT' => ['Object.id' => $withHits[$key]]];
+                }
+            }
+        }
+
+        return $conditions;
+    }
+
+    /**
+     * The page of a paginated list that holds one row, read under the list's
+     * own conditions and order ($sort, then id ascending).
+     *
+     * @param Model $model the list's model
+     * @param array $conditions the list's conditions
+     * @param array $row conditions picking the row out of the list
+     * @param string $sort
+     * @param string $direction ASC or DESC
+     * @param int $limit
+     * @return int|null null when the row is not in the list
+     */
+    private function __pageHolding(Model $model, array $conditions, array $row, $sort, $direction, $limit)
+    {
+        $alias = $model->alias;
+        $match = $conditions;
+        $match[] = $row;
+        $found = $model->find('first', [
+            'conditions' => $match,
+            'fields' => [$alias . '.id', $alias . '.' . $sort],
+            'recursive' => -1,
+        ]);
+        $value = $found[$alias][$sort] ?? null;
+        if ($value === null) {
+            return null;
+        }
+        $before = $conditions;
+        $before[] = ['OR' => [
+            $alias . '.' . $sort . ($direction === 'DESC' ? ' >' : ' <') => $value,
+            'AND' => [
+                $alias . '.' . $sort => $value,
+                $alias . '.id <' => $found[$alias]['id'],
+            ],
+        ]];
+        $position = $model->find('count', ['conditions' => $before, 'recursive' => -1]);
+        return intdiv($position, $limit) + 1;
     }
 
     /**
@@ -1973,8 +3944,22 @@ class Event extends AppModel
      *   - direction (string, default 'desc')
      *   - deleted (int, 0/1/2)
      *   - name (string|null) object template name filter
+     *   - object (int|null) one object, by id
      *   - meta-category (string|null)
-     *   - searchFor (string|null) search in object attribute values
+     *   - searchFor (string|null) substring search over the object's own
+     *     uuid / name / comment and its attributes' values and uuids
+     *   - category, type, tags, galaxy: an object stays when one of its
+     *     attributes matches them all
+     *   - toIDS, correlation, feed, warning, analystData (1=at least one of
+     *     its attributes has it, 2=none has; analyst data counts the object's
+     *     own as well)
+     *   - seen (int|null, 1=the object or one of its attributes has a first
+     *     or last seen date, 2=none has)
+     *   - org (string|null) creator org name of the object's event
+     *   - eventIds (int[]|null) extended / extending view: every event whose
+     *     objects belong in the list
+     *   - focus (string|null) attribute uuid: without an explicit page, open
+     *     the page holding its object
      * @return array ['Object' => [...], 'total' => int]
      */
     public function fetchPaginatedObjects(
@@ -2001,47 +3986,112 @@ class Event extends AppModel
 
         $isSiteAdmin = $user['Role']['perm_site_admin'];
 
+        // In an extended / extending view the list spans every event merged into it.
+        $eventIds = empty($options['eventIds'])
+            ? [(int)$eventId]
+            : array_values(array_unique(array_map(
+                'intval', (array)$options['eventIds']
+            )));
+        // Creator org: only tells objects apart in an extended view.
+        if (!empty($options['org'])) {
+            $eventIds = $this->__eventIdsOfOrg($eventIds, $options['org']);
+        }
+
         // Object-level conditions
         $conditions = [
-            'Object.event_id' => $eventId,
+            'Object.event_id' => $eventIds,
         ];
 
-        // Deleted filter
+        // Deleted filter. 2 is the index's Deleted toggle: it keeps only the
+        // objects holding something soft-deleted — the object itself, or one
+        // of its attributes, which would otherwise have nowhere left to show.
+        //
+        // The objects that survive are rendered whole ($attrDeleted), deleted
+        // rows highlighted: a deleted object stripped of its live attributes,
+        // or a live object down to its single deleted row, reads as data loss.
+        //
+        // Soft-deleted rows come only from the events whose deleted data the
+        // user may see (eventIdsShowingDeleted()).
         $deleted = (int)($options['deleted'] ?? 0);
+        $deletedEventIds = $deleted === 0
+            ? [] : $this->eventIdsShowingDeleted($user, $eventIds);
+        $attrDeleted = $deleted === 0
+            ? ['Attribute.deleted' => 0]
+            : ['OR' => [
+                'Attribute.deleted' => 0,
+                'Attribute.event_id' => $deletedEventIds ?: [-1],
+            ]];
         if ($deleted === 1) {
-            $conditions['Object.deleted'] = [0, 1];
+            $conditions[] = ['OR' => [
+                'Object.deleted' => 0,
+                'Object.event_id' => $deletedEventIds ?: [-1],
+            ]];
         } elseif ($deleted === 2) {
-            $conditions['Object.deleted'] = 1;
+            $conditions['Object.event_id'] = $deletedEventIds ?: [-1];
+            $objectIdsWithDeletedAttrs = empty($deletedEventIds)
+                ? [] : $this->objectIdsWithDeletedAttributes($deletedEventIds);
+            $conditions[] = ['OR' => [
+                'Object.deleted' => 1,
+                'Object.id' => empty($objectIdsWithDeletedAttrs)
+                    ? [-1] : $objectIdsWithDeletedAttrs,
+            ]];
         } else {
             $conditions['Object.deleted'] = 0;
+        }
+
+        // Proposals filter: keep only the objects holding an attribute with a
+        // pending proposal, rather than flagging them inside the whole list.
+        if (!empty($options['proposal'])) {
+            $objectIdsWithProposals =
+                $this->objectIdsWithProposals($eventIds, $attrDeleted);
+            $conditions['Object.id'] = empty($objectIdsWithProposals)
+                ? [-1] : $objectIdsWithProposals;
         }
 
         // Optional filters
         if (!empty($options['name'])) {
             $conditions['Object.name'] = $options['name'];
         }
+        if (!empty($options['object'])) {
+            $conditions[] = ['Object.id' => (int)$options['object']];
+        }
         if (!empty($options['meta-category'])) {
             $conditions['Object.meta-category'] =
                 $options['meta-category'];
         }
+        if (isset($options['distribution']) && $options['distribution'] !== '') {
+            $conditions['Object.distribution'] = (int)$options['distribution'];
+        }
+
+        $sgids = $this->SharingGroup->authorizedIds($user);
+        // The attributes an object is judged on: the ones it shows.
+        $attrScope = [
+            'Attribute.event_id' => $eventIds,
+            'Attribute.object_id !=' => 0,
+            $attrDeleted,
+        ];
+        if (!$isSiteAdmin) {
+            $attrScope[] = ['OR' => [
+                ['AND' => [
+                    'Attribute.distribution >' => 0,
+                    'Attribute.distribution !=' => 4,
+                ]],
+                ['AND' => [
+                    'Attribute.distribution' => 4,
+                    'Attribute.sharing_group_id' => $sgids,
+                ]],
+                $this->eventOwnerSubquery('Attribute') . ' = ' . (int)$user['org_id'],
+            ]];
+        }
+        foreach ($this->__objectAttributeFilterConditions(
+            $user, $eventId, $eventIds, $attrScope, $options
+        ) as $condition) {
+            $conditions[] = $condition;
+        }
 
         // Object distribution ACL for non-site-admins
-        $sgids = $this->SharingGroup->authorizedIds($user);
         if (!$isSiteAdmin) {
-            $objectCondSelect =
-                '(SELECT events.org_id FROM events'
-                . ' WHERE events.id = Object.event_id)';
-            if (!$this->isMysql()) {
-                $schema = $this->getDataSource()
-                    ->config['schema'];
-                $objectCondSelect = sprintf(
-                    '(SELECT "%s"."events"."org_id"'
-                    . ' FROM "%s"."events"'
-                    . ' WHERE "%s"."events"."id"'
-                    . ' = "Object"."event_id")',
-                    $schema, $schema, $schema
-                );
-            }
+            $objectCondSelect = $this->eventOwnerSubquery('Object');
             $conditions['AND'][0]['OR'] = [
                 ['AND' => [
                     'Object.distribution >' => 0,
@@ -2051,7 +4101,7 @@ class Event extends AppModel
                     'Object.distribution' => 4,
                     'Object.sharing_group_id' => $sgids,
                 ]],
-                $objectCondSelect => $user['org_id'],
+                $objectCondSelect . ' = ' . (int)$user['org_id'],
             ];
         }
 
@@ -2073,24 +4123,29 @@ class Event extends AppModel
             'Object.last_seen',
         ];
 
-        // If searchFor is set, we need to find objects that
-        // have at least one attribute matching the search term.
-        // We do this via a subquery on the object IDs.
+        // If searchFor is set, keep the objects that match it themselves or
+        // hold at least one matching attribute among those they show. Matching
+        // a UUID on either side is what lets a deep link onto one object, or
+        // onto one of its attributes, land on it. The attribute side is read
+        // once, for both the count and the page.
         if (!empty($options['searchFor'])) {
-            $db = $this->getDataSource();
-            $subQuery = $db->buildStatement([
-                'fields' => ['DISTINCT Attribute.object_id'],
-                'table' => 'attributes',
-                'alias' => 'Attribute',
-                'conditions' => [
-                    'Attribute.event_id' => $eventId,
-                    'Attribute.object_id !=' => 0,
-                    'Attribute.value1 LIKE' =>
-                        '%' . $options['searchFor'] . '%',
+            $needle = '%' . $options['searchFor'] . '%';
+            $matchingObjectIds = $this->Attribute->find('column', [
+                'fields' => ['Attribute.object_id'],
+                'conditions' => $attrScope + [
+                    'OR' => [
+                        'Attribute.value1 LIKE' => $needle,
+                        'Attribute.uuid LIKE' => $needle,
+                    ],
                 ],
-            ], $this->Attribute);
-            $conditions[] =
-                'Object.id IN (' . $subQuery . ')';
+                'unique' => true,
+            ]);
+            $conditions[] = ['OR' => [
+                'Object.uuid LIKE' => $needle,
+                'Object.name LIKE' => $needle,
+                'Object.comment LIKE' => $needle,
+                'Object.id' => empty($matchingObjectIds) ? [-1] : $matchingObjectIds,
+            ]];
         }
 
         // Count total (for pagination metadata)
@@ -2099,12 +4154,28 @@ class Event extends AppModel
             'recursive' => -1,
         ]);
 
+        // A deep link onto one of an object's attributes opens the page holding the object
+        if (!empty($options['focus']) && empty($options['page'])) {
+            $focusObjectId = $this->Attribute->find('first', [
+                'conditions' => $attrScope + ['Attribute.uuid' => $options['focus']],
+                'fields' => ['Attribute.object_id'],
+                'recursive' => -1,
+            ]);
+            if (!empty($focusObjectId)) {
+                $page = $this->__pageHolding(
+                    $this->Object, $conditions,
+                    ['Object.id' => $focusObjectId['Attribute']['object_id']],
+                    $sort, $direction, $limit
+                ) ?? $page;
+            }
+        }
+
         // Fetch page of objects
         $objects = $this->Object->find('all', [
             'conditions' => $conditions,
             'fields' => $objectFields,
             'recursive' => -1,
-            'order' => ['Object.' . $sort => $direction],
+            'order' => ['Object.' . $sort => $direction, 'Object.id' => 'ASC'],
             'limit' => $limit,
             'offset' => ($page - 1) * $limit,
         ]);
@@ -2128,27 +4199,19 @@ class Event extends AppModel
             $flat[$obj['id']] = $obj;
         }
 
-        // Fetch attributes for these objects with ACL
+        $fieldOrder = $this->Object->fieldOrderByTemplate(
+            array_column($flat, 'template_uuid')
+        );
+
+        // Fetch attributes for these objects with ACL, in the deleted scope
+        // settled above.
         $attrConditions = [
-            'Attribute.event_id' => $eventId,
+            'Attribute.event_id' => $eventIds,
             'Attribute.object_id' => $objectIds,
-            'Attribute.deleted' => 0,
+            $attrDeleted,
         ];
         if (!$isSiteAdmin) {
-            $attributeCondSelect =
-                '(SELECT events.org_id FROM events'
-                . ' WHERE events.id = Attribute.event_id)';
-            if (!$this->isMysql()) {
-                $schema = $this->getDataSource()
-                    ->config['schema'];
-                $attributeCondSelect = sprintf(
-                    '(SELECT "%s"."events"."org_id"'
-                    . ' FROM "%s"."events"'
-                    . ' WHERE "%s"."events"."id"'
-                    . ' = "Attribute"."event_id")',
-                    $schema, $schema, $schema
-                );
-            }
+            $attributeCondSelect = $this->eventOwnerSubquery('Attribute');
             $attrConditions['AND'][0]['OR'] = [
                 ['AND' => [
                     'Attribute.distribution >' => 0,
@@ -2158,7 +4221,7 @@ class Event extends AppModel
                     'Attribute.distribution' => 4,
                     'Attribute.sharing_group_id' => $sgids,
                 ]],
-                $attributeCondSelect => $user['org_id'],
+                $attributeCondSelect . ' = ' . (int)$user['org_id'],
             ];
         }
 
@@ -2186,7 +4249,7 @@ class Event extends AppModel
             'conditions' => $attrConditions,
             'fields' => $attrFields,
             'recursive' => -1,
-            'order' => ['Attribute.object_relation' => 'ASC'],
+            'order' => ['Attribute.object_relation' => 'ASC', 'Attribute.id' => 'ASC'],
         ]);
 
         // Collect attribute IDs and group by object
@@ -2237,10 +4300,10 @@ class Event extends AppModel
             }
         }
 
-        // Bulk-load proposals (shadow attributes) for
-        // attributes in these objects
+        // Bulk-load proposals (shadow attributes) for attributes in these
+        // objects — only when the caller asked for them (proposals toggle).
         $proposalsByAttr = [];
-        if (!empty($allAttrIds)) {
+        if (!empty($allAttrIds) && !empty($options['proposal'])) {
             $proposals = $this->ShadowAttribute->find('all', [
                 'conditions' => [
                     'ShadowAttribute.old_id' => $allAttrIds,
@@ -2248,9 +4311,23 @@ class Event extends AppModel
                 ],
                 'recursive' => -1,
             ]);
+            $orgIds = [];
             foreach ($proposals as $p) {
-                $proposalsByAttr[$p['ShadowAttribute']['old_id']][]
-                    = $p['ShadowAttribute'];
+                $orgIds[$p['ShadowAttribute']['org_id']] = true;
+            }
+            $orgNames = [];
+            if (!empty($orgIds)) {
+                $orgModel = ClassRegistry::init('Organisation');
+                $orgNames = $orgModel->find('list', [
+                    'conditions' => ['Organisation.id' => array_keys($orgIds)],
+                    'fields' => ['Organisation.id', 'Organisation.name'],
+                    'recursive' => -1,
+                ]);
+            }
+            foreach ($proposals as $p) {
+                $sa = $p['ShadowAttribute'];
+                $sa['org_name'] = $orgNames[$sa['org_id']] ?? $sa['org_id'];
+                $proposalsByAttr[$sa['old_id']][] = $sa;
             }
         }
 
@@ -2276,10 +4353,73 @@ class Event extends AppModel
                         $proposalsByAttr[$attr['id']] ?? [];
                 }
                 unset($attr);
+                // Highest ui-priority first else keeps the alphabetical order
+                $rank = $fieldOrder[$obj['template_uuid']] ?? [];
+                if (!empty($rank)) {
+                    usort(
+                        $attrsByObject[$objId],
+                        function ($a, $b) use ($rank) {
+                            return ($rank[$a['object_relation']] ?? PHP_INT_MAX)
+                                <=> ($rank[$b['object_relation']] ?? PHP_INT_MAX);
+                        }
+                    );
+                }
                 $obj['Attribute'] = $attrsByObject[$objId];
             }
         }
         unset($obj);
+
+        /*
+         * References, in one query for the whole page rather than one per object:
+         * the card header shows how many an object carries and what they point at.
+         */
+        $references = $this->Object->ObjectReference->find('all', [
+            'recursive' => -1,
+            'conditions' => [
+                'ObjectReference.object_id' => $objectIds,
+                'ObjectReference.deleted' => 0,
+            ],
+            'fields' => [
+                'ObjectReference.id',
+                'ObjectReference.uuid',
+                'ObjectReference.object_id',
+                'ObjectReference.referenced_id',
+                'ObjectReference.referenced_uuid',
+                'ObjectReference.referenced_type',
+                'ObjectReference.relationship_type',
+                'ObjectReference.comment',
+            ],
+            'order' => ['ObjectReference.id' => 'ASC'],
+        ]);
+        $referenceTargets = $this->Object->ObjectReference->describeTargets(
+            $user, array_column($references, 'ObjectReference')
+        );
+        $referencesByObject = [];
+        foreach ($references as $reference) {
+            $row = $reference['ObjectReference'];
+            $row['Target'] = $referenceTargets[$row['referenced_uuid']] ?? null;
+            $referencesByObject[$row['object_id']][] = $row;
+        }
+        foreach ($flat as $objId => &$obj) {
+            $obj['ObjectReference'] = $referencesByObject[$objId] ?? [];
+        }
+        unset($obj);
+
+        // Move each object-attribute's is_galaxy tags into a ['Galaxy'] array
+        $galaxyMap = [];
+        $galaxyFlat = [];
+        foreach ($flat as $objId => $obj) {
+            foreach (($obj['Attribute'] ?? []) as $idx => $attr) {
+                $galaxyMap[] = [$objId, $idx];
+                $galaxyFlat[] = $attr;
+            }
+        }
+        if (!empty($galaxyFlat)) {
+            $galaxyFlat = $this->attributeGalaxiesFromTags($galaxyFlat, $user);
+            foreach ($galaxyMap as $i => $pos) {
+                $flat[$pos[0]]['Attribute'][$pos[1]] = $galaxyFlat[$i];
+            }
+        }
 
         // Attach SharingGroup names for distribution==4
         $sgIdsNeeded = [];
@@ -2391,41 +4531,18 @@ class Event extends AppModel
     }
 
     /**
-     * Enrich a flat array of attributes with warninglist
-     * hits, feed/server correlations, attribute
-     * correlations, and sighting data.
+     * Attach feed hits, and server hits for the users allowed to see them.
      *
      * @param array $attributes Flat array of attributes
      * @param array $user
-     * @param int   $eventId
-     * @return array [
-     *   'attributes' => [...enriched...],
-     *   'sightings_csv' => [...]
-     * ]
+     * @param int $eventId
+     * @return array
      */
-    private function __enrichAttributes(
+    private function __attachFeedAndServerHits(
         array $attributes,
         array $user,
         $eventId
     ) {
-        if (empty($attributes)) {
-            return [
-                'attributes' => [],
-                'sightings_csv' => [],
-            ];
-        }
-
-        // Warninglist hits
-        if (!isset($this->Warninglist)) {
-            $this->Warninglist = ClassRegistry::init(
-                'Warninglist'
-            );
-        }
-        $this->Warninglist->attachWarninglistToAttributes(
-            $attributes
-        );
-
-        // Feed and server correlations
         if (!isset($this->Feed)) {
             $this->Feed = ClassRegistry::init('Feed');
         }
@@ -2450,6 +4567,69 @@ class Event extends AppModel
                     $eventShell, false, 'Server'
                 );
         }
+        return $attributes;
+    }
+
+    /**
+     * Enrich a flat array of attributes with warninglist
+     * hits, feed/server correlations, attribute
+     * correlations, and sighting data.
+     *
+     * @param array $attributes Flat array of attributes
+     * @param array $user
+     * @param int   $eventId
+     * @return array [
+     *   'attributes' => [...enriched...],
+     *   'sightings_csv' => [...]
+     * ]
+     */
+    private function __enrichAttributes(
+        array $attributes,
+        array $user,
+        $eventId,
+        array $eventIds = []
+    ) {
+        if (empty($eventIds)) {
+            $eventIds = [(int)$eventId];
+        }
+        if (empty($attributes)) {
+            return [
+                'attributes' => [],
+                'sightings_csv' => [],
+            ];
+        }
+
+        // Warninglist hits
+        if (!isset($this->Warninglist)) {
+            $this->Warninglist = ClassRegistry::init(
+                'Warninglist'
+            );
+        }
+        $this->Warninglist->attachWarninglistToAttributes(
+            $attributes
+        );
+
+        $scanAttachments = $this->loadAttachmentScan()->isEnabled();
+        foreach ($attributes as &$attribute) {
+            if (($attribute['category'] ?? '') === 'Financial fraud') {
+                $attribute = $this->Attribute->attachValidationWarnings($attribute);
+            }
+            if ($scanAttachments && ($attribute['type'] ?? '') === 'attachment') {
+                $attribute['infected'] = $this->loadAttachmentScan()->isInfected(
+                    AttachmentScan::TYPE_ATTRIBUTE, $attribute['id']
+                );
+            }
+        }
+        unset($attribute);
+
+        $attributes = $this->__attachFeedAndServerHits(
+            $attributes, $user, $eventId
+        );
+
+        if ($this->Attribute->Correlation->getCorrelationModelName() !== 'OnDemand') {
+            $attributes = $this->Attribute->Correlation
+                ->attachCorrelationExclusion($attributes);
+        }
 
         // Attribute correlations
         $attributeIds = array_column($attributes, 'id');
@@ -2458,20 +4638,45 @@ class Event extends AppModel
             ->getAttributeCorrelations(
                 $user, $eventId, $sgids, $attributeIds
             );
+        $correlatedOrgIds = [];
+        foreach ($correlations as $related) {
+            foreach ($related as $entry) {
+                if (!empty($entry['org_id'])) {
+                    $correlatedOrgIds[$entry['org_id']] = true;
+                }
+            }
+        }
+        $orgNames = empty($correlatedOrgIds) ? [] : $this->Orgc->find('list', [
+            'conditions' => ['Orgc.id' => array_keys($correlatedOrgIds)],
+            'fields' => ['Orgc.id', 'Orgc.name'],
+            'recursive' => -1,
+        ]);
         foreach ($attributes as &$attribute) {
-            $attribute['RelatedAttribute'] =
-                $correlations[$attribute['id']] ?? [];
+            $related = $correlations[$attribute['id']] ?? [];
+            foreach ($related as &$entry) {
+                $entry['org_name'] = $orgNames[$entry['org_id'] ?? 0] ?? null;
+            }
+            unset($entry);
+            $attribute['RelatedAttribute'] = $related;
         }
         unset($attribute);
 
-        // Sighting data
+        // Sighting data. In an extended view a row can belong to any event of
+        // the set, so the statistics are asked for all of them at once.
+        $orgIdByEvent = $this->find('list', [
+            'conditions' => ['Event.id' => $eventIds],
+            'fields' => ['Event.id', 'Event.org_id'],
+            'recursive' => -1,
+        ]);
+        $sightingEvents = [];
+        foreach ($eventIds as $sightingEventId) {
+            $sightingEvents[] = ['Event' => [
+                'id' => $sightingEventId,
+                'org_id' => $orgIdByEvent[$sightingEventId] ?? null,
+            ]];
+        }
         $sightingsData = $this->Sighting->eventsStatistic(
-            [['Event' => [
-                'id' => $eventId,
-                'org_id' => $this->field('org_id', [
-                    'Event.id' => $eventId,
-                ]),
-            ]]],
+            $sightingEvents,
             $user
         );
         foreach ($attributes as &$attribute) {
@@ -2568,6 +4773,1014 @@ class Event extends AppModel
         return $event;
     }
 
+    /**
+     * An event as the AI module receives it: the REST representation of
+     * /events/view, as the given user sees it.
+     *
+     * @param array $user
+     * @param int $id
+     * @return array|null ['Event' => ...], or null when the event does not
+     *         exist or is not visible to the user
+     */
+    public function fetchEventForAi(array $user, $id)
+    {
+        // Correlations are noise for a language model and can be large.
+        $events = $this->fetchEvent($user, [
+            'eventid' => (int)$id,
+            'includeAllTags' => true,
+            'includeEventCorrelations' => false,
+        ]);
+        if (empty($events[0])) {
+            return null;
+        }
+        App::uses('JSONConverterTool', 'Tools');
+        return JSONConverterTool::convert($events[0], !empty($user['Role']['perm_site_admin']), true);
+    }
+
+    /**
+     * Whether the user may modify the event. Mirror of
+     * ACLComponent::canModifyEvent() for model and worker code, where the
+     * component is not available.
+     *
+     * @param array $user
+     * @param array $event with an Event key holding orgc_id and user_id
+     * @return bool
+     */
+    public function userCanModifyEvent(array $user, array $event)
+    {
+        if (!empty($user['Role']['perm_site_admin'])) {
+            return true;
+        }
+        if ($this->isProtectedFromSyncUser($user, $event)) {
+            return false;
+        }
+        if (!empty($user['Role']['perm_modify_org']) && $event['Event']['orgc_id'] == $user['org_id']) {
+            return true;
+        }
+        if (!empty($user['Role']['perm_modify']) && $event['Event']['user_id'] == $user['id']) {
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * A sync user that is neither a site admin nor an internal sync user may
+     * change a protected event only through events/edit with a valid
+     * signature: every other write path refuses it.
+     *
+     * @param array $user
+     * @param array $event with an Event key; `protected` is looked up when missing
+     * @return bool
+     */
+    public function isProtectedFromSyncUser(array $user, array $event)
+    {
+        if (
+            empty($user['Role']['perm_sync']) ||
+            !empty($user['Role']['perm_site_admin']) ||
+            !empty($user['Role']['perm_sync_internal'])
+        ) {
+            return false;
+        }
+        // Many callers load the event with a short field list.
+        if (array_key_exists('protected', $event['Event'])) {
+            return (bool)$event['Event']['protected'];
+        }
+        if (empty($event['Event']['id'])) {
+            return true;
+        }
+        return $this->hasAny(['Event.id' => $event['Event']['id'], 'Event.protected' => 1]);
+    }
+
+    /**
+     * @param array $user
+     * @param array $event with an Event key
+     * @throws ForbiddenException
+     */
+    public function assertNotProtectedFromSyncUser(array $user, array $event)
+    {
+        if ($this->isProtectedFromSyncUser($user, $event)) {
+            throw new ForbiddenException(__('This event is protected: a sync user may change it only through events/edit with a valid signature.'));
+        }
+    }
+
+    /**
+     * Split the tag names of a module answer (results.Tag) into the two
+     * ai-computer-assisted provenance names (Module::AI_PROVENANCE_TAGS,
+     * matched case-insensitively, returned in their canonical spelling) and
+     * the rest, in the module's order, blanks and duplicates dropped.
+     *
+     * @param array $tags [{name}, ...] or [name, ...]
+     * @return array {provenance: [names], other: [names]}
+     */
+    public static function splitAiTagNames(array $tags)
+    {
+        App::uses('Module', 'Model');
+        $canonical = [];
+        foreach (Module::AI_PROVENANCE_TAGS as $name) {
+            $canonical[mb_strtolower($name)] = $name;
+        }
+        $split = ['provenance' => [], 'other' => []];
+        $seen = [];
+        foreach ($tags as $tag) {
+            $name = is_array($tag) ? ($tag['name'] ?? null) : $tag;
+            if (!is_string($name) || trim($name) === '') {
+                continue;
+            }
+            $name = trim($name);
+            $key = mb_strtolower($name);
+            if (isset($seen[$key])) {
+                continue;
+            }
+            $seen[$key] = true;
+            if (isset($canonical[$key])) {
+                $split['provenance'][] = $canonical[$key];
+            } else {
+                $split['other'][] = $name;
+            }
+        }
+        return $split;
+    }
+
+    /**
+     * The sentence a summary message ends with when the run also tagged the
+     * event, empty otherwise.
+     *
+     * @param array $result an aiSummarize() result
+     * @return string
+     */
+    public static function aiTagsNote(array $result)
+    {
+        if (empty($result['tags']['attached']) && empty($result['tags']['replaced'])) {
+            return '';
+        }
+        $note = ' ' . __('Event tagged %s.', implode(', ', $result['tags']['attached']));
+        if (!empty($result['tags']['replaced'])) {
+            $note .= ' ' . __('Replaced %s.', implode(', ', $result['tags']['replaced']));
+        }
+        return $note;
+    }
+
+    /**
+     * The lower-cased `namespace:predicate=` prefix of a machine tag, or
+     * null for a tag without a value. Two tags sharing the prefix are values
+     * of the same predicate.
+     *
+     * @param string $name
+     * @return string|null
+     */
+    public static function aiTagPredicatePrefix($name)
+    {
+        $equals = strpos($name, '=');
+        $colon = strpos($name, ':');
+        if ($equals === false || $colon === false || $colon > $equals) {
+            return null;
+        }
+        return mb_strtolower(substr($name, 0, $equals + 1));
+    }
+
+    /**
+     * Attach the tags of a module answer (results.Tag) to the event.
+     *
+     * The two provenance names go through Tag::captureAiProvenanceTags()
+     * (rows guaranteed, no tag-editor permission needed). Both predicates of
+     * the ai-computer-assisted taxonomy are exclusive and a fresh AI write
+     * makes the event's AI content unreviewed again, so a sibling value
+     * already on the event (say review-level="human-reviewed") is replaced,
+     * not kept next to the new one. Any other name follows the normal rules:
+     * captureTag() (creation needs perm_tag_editor, reserved tags refused)
+     * and the taxonomy exclusivity check, as an accepted A3 suggestion does.
+     * Idempotent: a tag already on the event is skipped. Does not unpublish;
+     * the caller's write already did, or decides.
+     *
+     * @param array $user
+     * @param int $eventId
+     * @param array $results the module's results block
+     * @param bool $local attach (and replace) as local tags
+     * @return array {attached: [names], replaced: [names], skipped: [names], failed: {name: reason}}
+     */
+    public function aiAttachResultTags(array $user, $eventId, array $results, $local = false)
+    {
+        $eventId = (int)$eventId;
+        $local = (bool)$local;
+        $outcome = ['attached' => [], 'replaced' => [], 'skipped' => [], 'failed' => []];
+        $split = self::splitAiTagNames(isset($results['Tag']) && is_array($results['Tag']) ? $results['Tag'] : []);
+        if (empty($split['provenance']) && empty($split['other'])) {
+            return $outcome;
+        }
+        $Tag = $this->EventTag->Tag;
+        $ids = [];
+        if (!empty($split['provenance'])) {
+            foreach ($Tag->captureAiProvenanceTags($user) as $name => $id) {
+                if (in_array($name, $split['provenance'], true)) {
+                    $ids[$name] = $id;
+                }
+            }
+        }
+        foreach ($split['other'] as $name) {
+            $ids[$name] = $Tag->captureTag(['name' => $name], $user);
+        }
+        $current = $this->EventTag->find('all', [
+            'conditions' => ['EventTag.event_id' => $eventId],
+            'contain' => ['Tag' => ['fields' => ['Tag.id', 'Tag.name']]],
+            'fields' => ['EventTag.id', 'EventTag.tag_id', 'EventTag.local'],
+            'recursive' => -1,
+        ]);
+        $eventTagNames = [];
+        foreach ($current as $row) {
+            if (!empty($row['Tag']['name'])) {
+                $eventTagNames[] = $row['Tag']['name'];
+            }
+        }
+        $Taxonomy = ClassRegistry::init('Taxonomy');
+        $log = $this->loadLog();
+        foreach ($ids as $name => $tagId) {
+            if (!$tagId) {
+                $outcome['failed'][$name] = __('the tag does not exist or is reserved for another organisation or user');
+                continue;
+            }
+            if (in_array($name, $split['provenance'], true)) {
+                $prefix = self::aiTagPredicatePrefix($name);
+                foreach ($current as $row) {
+                    $rowName = isset($row['Tag']['name']) ? $row['Tag']['name'] : '';
+                    if ((int)$row['EventTag']['tag_id'] === (int)$tagId || (bool)$row['EventTag']['local'] !== $local) {
+                        continue;
+                    }
+                    if ($prefix === null || self::aiTagPredicatePrefix($rowName) !== $prefix) {
+                        continue;
+                    }
+                    if ($this->EventTag->detachTagFromEvent($eventId, $row['EventTag']['tag_id'], $local)) {
+                        $outcome['replaced'][] = $rowName;
+                        $eventTagNames = array_values(array_diff($eventTagNames, [$rowName]));
+                        $log->createLogEntry(
+                            $user,
+                            'tag',
+                            'Event',
+                            $eventId,
+                            sprintf('Removed%s tag (%s) "%s" from event (%s)', $local ? ' local' : '', $row['EventTag']['tag_id'], $rowName, $eventId),
+                            sprintf('Replaced by the AI provenance tag "%s"', $name)
+                        );
+                    }
+                }
+            } elseif (!$Taxonomy->checkIfNewTagIsAllowedByTaxonomy($name, $eventTagNames)) {
+                $outcome['failed'][$name] = __('refused by taxonomy exclusivity against the event\'s tags');
+                continue;
+            }
+            $nothingToChange = false;
+            if (!$this->EventTag->attachTagToEvent($eventId, ['id' => $tagId, 'local' => $local], $nothingToChange)) {
+                $outcome['failed'][$name] = __('the tag could not be attached');
+                continue;
+            }
+            if ($nothingToChange) {
+                $outcome['skipped'][] = $name;
+                continue;
+            }
+            $outcome['attached'][] = $name;
+            $eventTagNames[] = $name;
+            $log->createLogEntry(
+                $user,
+                'tag',
+                'Event',
+                $eventId,
+                sprintf('Attached%s tag (%s) "%s" to event (%s)', $local ? ' local' : '', $tagId, $name, $eventId),
+                sprintf('Event (%s) tagged as Tag (%s)%s by the AI module', $eventId, $tagId, $local ? ' locally' : '')
+            );
+        }
+        return $outcome;
+    }
+
+    /**
+     * A4 — ask the AI module for the indicators it reads out of the event's
+     * reports (use-case infoextraction) and hand back what MISP would save:
+     * the module's new attributes and objects, MISP core format, normalised
+     * like any misp_standard import (handleMispFormatFromModuleResult(): the
+     * module's comment, to_ids and Tag[] kept, category and distribution
+     * filled). The two provenance tag rows are guaranteed here so the tags
+     * on every element survive the save whoever the user is. Only
+     * results.Attribute and results.Object are read; results.Event is the
+     * module's processed copy and is ignored. Nothing is written.
+     *
+     * @param array $user
+     * @param int $eventId
+     * @param array|null $onlyReportUuids send only these reports (the workflow node's
+     *        loop guard); null sends every report the user may read
+     * @return array {Event: {...}, Attribute: [...], Object: [...], rejected: [{type, value, reason}], metadata: [...]}
+     * @throws NotFoundException|ForbiddenException|MethodNotAllowedException|Exception with a user-facing message
+     */
+    public function aiExtractIndicators(array $user, $eventId, ?array $onlyReportUuids = null)
+    {
+        $event = $this->fetchSimpleEvent($user, $eventId);
+        if (empty($event)) {
+            throw new NotFoundException(__('Invalid event.'));
+        }
+        if (!$this->userCanModifyEvent($user, $event)) {
+            throw new ForbiddenException(__('You do not have permission to modify this event.'));
+        }
+        $data = $this->fetchEventForAi($user, $eventId);
+        if (empty($data)) {
+            throw new NotFoundException(__('Invalid event.'));
+        }
+        $reports = 0;
+        $kept = [];
+        foreach (isset($data['Event']['EventReport']) ? $data['Event']['EventReport'] : [] as $report) {
+            if (!empty($report['deleted'])) {
+                continue;
+            }
+            if ($onlyReportUuids !== null && !in_array($report['uuid'] ?? '', $onlyReportUuids, true)) {
+                continue;
+            }
+            $kept[] = $report;
+            $reports++;
+        }
+        $data['Event']['EventReport'] = $kept;
+        if ($reports === 0) {
+            // The module would answer nothing and still burn an LLM call.
+            throw new MethodNotAllowedException(__('The event has no report to extract indicators from.'));
+        }
+        $this->Module = ClassRegistry::init('Module');
+        $metadata = [];
+        $results = $this->Module->queryAI('infoextraction', $data, null, $metadata);
+        $answer = ['results' => [
+            'Attribute' => isset($results['Attribute']) && is_array($results['Attribute']) ? $results['Attribute'] : [],
+            'Object' => isset($results['Object']) && is_array($results['Object']) ? $results['Object'] : [],
+        ]];
+        $resolved = $this->handleMispFormatFromModuleResult($answer);
+        $resolved['Event'] = $event['Event'];
+        $resolved['Attribute'] = isset($resolved['Attribute']) ? $resolved['Attribute'] : [];
+        $resolved['Object'] = isset($resolved['Object']) ? $resolved['Object'] : [];
+        $resolved['rejected'] = isset($metadata['rejected']) && is_array($metadata['rejected']) ? array_values($metadata['rejected']) : [];
+        $resolved['metadata'] = $metadata;
+        if (!empty($resolved['Attribute']) || !empty($resolved['Object'])) {
+            $this->EventTag->Tag->captureAiProvenanceTags($user);
+        }
+        return $resolved;
+    }
+
+    /**
+     * A4 — save an extraction (what aiExtractIndicators() returned, or the
+     * subset a review kept) onto the event through the module-result path
+     * every import module uses: tags captured per element, an element already
+     * on the event recovered rather than duplicated, one unpublish.
+     *
+     * @param array $user
+     * @param int $eventId
+     * @param array $resolved {Attribute, Object, rejected?}
+     * @return array {message: the saver's report, attributes, objects, rejected}
+     */
+    public function aiApplyExtraction(array $user, $eventId, array $resolved)
+    {
+        $counts = self::aiExtractionCounts($resolved);
+        $message = $this->processModuleResultsData(
+            $user,
+            [
+                'Attribute' => isset($resolved['Attribute']) ? $resolved['Attribute'] : [],
+                'Object' => isset($resolved['Object']) ? $resolved['Object'] : [],
+            ],
+            (int)$eventId,
+            'extracted by ai_connector'
+        );
+        return ['message' => (string)$message] + $counts;
+    }
+
+    /**
+     * A4 — direct apply: query and save in one go (worker, workflow node,
+     * REST). An empty answer writes nothing.
+     *
+     * @param array $user
+     * @param int $eventId
+     * @param array|null $onlyReportUuids see aiExtractIndicators()
+     * @return array {message, attributes, objects, rejected}
+     */
+    public function aiExtractAndApply(array $user, $eventId, ?array $onlyReportUuids = null)
+    {
+        $resolved = $this->aiExtractIndicators($user, $eventId, $onlyReportUuids);
+        if (empty($resolved['Attribute']) && empty($resolved['Object'])) {
+            return ['message' => '', 'attributes' => 0, 'objects' => 0, 'rejected' => count($resolved['rejected'])];
+        }
+        return $this->aiApplyExtraction($user, $eventId, $resolved);
+    }
+
+    /**
+     * A4 — background job when MISP.background_jobs is on (cake Event
+     * aiSummarize <user> extract <event> <job>), inline otherwise.
+     *
+     * @param array $user
+     * @param int $eventId
+     * @return array {job_id} or the result of aiExtractAndApply()
+     */
+    public function aiExtractIndicatorsRouter(array $user, $eventId)
+    {
+        if (Configure::read('MISP.background_jobs')) {
+            $job = ClassRegistry::init('Job');
+            $jobId = $job->createJob(
+                $user,
+                Job::WORKER_DEFAULT,
+                'ai_extract_indicators',
+                'Event: ' . (int)$eventId,
+                __('Waiting for the AI module.')
+            );
+            $this->getBackgroundJobsTool()->enqueue(
+                BackgroundJobsTool::DEFAULT_QUEUE,
+                BackgroundJobsTool::CMD_EVENT,
+                ['aiSummarize', $user['id'], 'extract', (int)$eventId, $jobId],
+                true,
+                $jobId
+            );
+            return ['job_id' => $jobId];
+        }
+        return $this->aiExtractAndApply($user, $eventId);
+    }
+
+    /**
+     * The report uuids named in extraction comments ("extracted by
+     * ai_connector from EventReport <uuid>[, <uuid>]…", whatever follows).
+     * Pure.
+     *
+     * @param array $comments attribute comments
+     * @return array unique uuids, lower-cased
+     */
+    public static function aiParseExtractedReportUuids(array $comments)
+    {
+        $uuids = [];
+        foreach ($comments as $comment) {
+            if (!is_string($comment) || stripos($comment, 'extracted by ai_connector from EventReport') !== 0) {
+                continue;
+            }
+            if (preg_match_all('/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i', $comment, $matches)) {
+                foreach ($matches[0] as $uuid) {
+                    $uuids[strtolower($uuid)] = true;
+                }
+            }
+        }
+        return array_keys($uuids);
+    }
+
+    /**
+     * The reports of an event an extraction already ran on: every uuid an
+     * attribute comment of the event cites (the workflow node's loop guard).
+     *
+     * @param int $eventId
+     * @return array uuids
+     */
+    public function aiExtractedReportUuids($eventId)
+    {
+        $comments = $this->Attribute->find('column', [
+            'conditions' => [
+                'Attribute.event_id' => (int)$eventId,
+                'Attribute.deleted' => 0,
+                'Attribute.comment LIKE' => 'extracted by ai_connector from EventReport %',
+            ],
+            'fields' => ['Attribute.comment'],
+        ]);
+        return self::aiParseExtractedReportUuids($comments);
+    }
+
+    /**
+     * Counts of an extraction: attributes (plain and inside objects), objects
+     * and the candidates the module rejected. Pure.
+     *
+     * @param array $resolved {Attribute, Object, rejected}
+     * @return array {attributes, objects, rejected}
+     */
+    public static function aiExtractionCounts(array $resolved)
+    {
+        $attributes = isset($resolved['Attribute']) && is_array($resolved['Attribute']) ? count($resolved['Attribute']) : 0;
+        $objects = isset($resolved['Object']) && is_array($resolved['Object']) ? $resolved['Object'] : [];
+        foreach ($objects as $object) {
+            $attributes += isset($object['Attribute']) && is_array($object['Attribute']) ? count($object['Attribute']) : 0;
+        }
+        return [
+            'attributes' => $attributes,
+            'objects' => count($objects),
+            'rejected' => isset($resolved['rejected']) && is_array($resolved['rejected']) ? count($resolved['rejected']) : 0,
+        ];
+    }
+
+    /**
+     * The sentence a direct apply answers with: what the module added, what
+     * it dropped, and the saver's own report when something went wrong.
+     *
+     * @param array $result of aiExtractAndApply()
+     * @return string
+     */
+    public static function aiExtractionMessage(array $result)
+    {
+        $attributes = (int)($result['attributes'] ?? 0);
+        $objects = (int)($result['objects'] ?? 0);
+        $rejected = (int)($result['rejected'] ?? 0);
+        if ($attributes === 0 && $objects === 0) {
+            $message = __('The AI module found no new indicator in the event\'s reports.');
+        } else {
+            $message = __n('%s indicator added by the AI module', '%s indicators added by the AI module', $attributes, $attributes);
+            if ($objects) {
+                $message .= ' ' . __n('(%s object)', '(%s objects)', $objects, $objects);
+            }
+            $message .= '.';
+        }
+        if ($rejected) {
+            $message .= ' ' . __n('%s candidate rejected by the module.', '%s candidates rejected by the module.', $rejected, $rejected);
+        }
+        $saver = isset($result['message']) ? trim((string)$result['message']) : '';
+        if ($saver !== '' && stripos($saver, 'could not be saved') !== false) {
+            $message .= ' ' . $saver;
+        }
+        return $message;
+    }
+
+    /**
+     * Summarise an event with the AI module: queued as a background job, or
+     * run at once when background jobs are off.
+     *
+     * @param array $user
+     * @param int $eventId
+     * @return array ['job_id' => int] when queued, else what aiSummarize() returns
+     * @throws Exception see aiSummarize()
+     */
+    public function aiSummarizeRouter(array $user, $eventId)
+    {
+        if (Configure::read('MISP.background_jobs')) {
+            $job = ClassRegistry::init('Job');
+            $jobId = $job->createJob(
+                $user,
+                Job::WORKER_DEFAULT,
+                'ai_summarize_event',
+                'Event: ' . (int)$eventId,
+                __('Waiting for the AI module.')
+            );
+            $this->getBackgroundJobsTool()->enqueue(
+                BackgroundJobsTool::DEFAULT_QUEUE,
+                BackgroundJobsTool::CMD_EVENT,
+                ['aiSummarize', $user['id'], 'event', (int)$eventId, $jobId],
+                true,
+                $jobId
+            );
+            return ['job_id' => $jobId];
+        }
+        return $this->aiSummarize($user, $eventId);
+    }
+
+    /**
+     * Summarise an event with the AI module and attach the answer as a new
+     * event report, as the given user: the read and edit checks are applied
+     * here again so that a worker writes with the requesting user's rights,
+     * and the report is added the way the UI adds one (the event is
+     * unpublished).
+     *
+     * @param array $user
+     * @param int $eventId
+     * @return array ['report_id' => int, 'name' => string]
+     * @throws NotFoundException|ForbiddenException|Exception with a user-facing message
+     */
+    public function aiSummarize(array $user, $eventId)
+    {
+        $event = $this->fetchSimpleEvent($user, $eventId);
+        if (empty($event)) {
+            throw new NotFoundException(__('Invalid event.'));
+        }
+        if (!$this->userCanModifyEvent($user, $event)) {
+            throw new ForbiddenException(__('You do not have permission to modify this event.'));
+        }
+        $data = $this->fetchEventForAi($user, $eventId);
+        if (empty($data)) {
+            throw new NotFoundException(__('Invalid event.'));
+        }
+        $this->Module = ClassRegistry::init('Module');
+        $results = $this->Module->queryAI('summarization_on_event', $data);
+        $answer = isset($results['EventReport']) && is_array($results['EventReport']) ? $results['EventReport'] : [];
+        if (empty($answer['content']) || !is_string($answer['content'])) {
+            throw new Exception(__('The AI module returned no report.'));
+        }
+        $name = isset($answer['name']) && is_string($answer['name']) ? trim($answer['name']) : '';
+        if ($name === '') {
+            $name = __('AI summary of event %s', $eventId);
+        }
+        $name = mb_substr($name, 0, 255);
+        $errors = $this->EventReport->addReport($user, [
+            'name' => $name,
+            'content' => $answer['content'],
+            'distribution' => 5,
+        ], $eventId);
+        if (!empty($errors)) {
+            throw new Exception(__('The AI summary could not be saved as a report: %s', json_encode($errors)));
+        }
+        // The module marks what it produced (the two ai-computer-assisted
+        // tags for the event); the report save above already unpublished.
+        $tags = $this->aiAttachResultTags($user, $eventId, $results);
+        return ['report_id' => (int)$this->EventReport->id, 'name' => $name, 'tags' => $tags];
+    }
+
+    /**
+     * Status of one AI tag suggestion (aiRecommendTags): why a row can or
+     * cannot be accepted. Only AI_TAG_OK rows are attachable.
+     */
+    const AI_TAG_OK = 'ok',
+        AI_TAG_PRESENT = 'present',
+        AI_TAG_NEEDS_TAG_EDITOR = 'needs_tag_editor',
+        AI_TAG_UNKNOWN_CLUSTER = 'unknown_cluster',
+        AI_TAG_RESTRICTED = 'restricted',
+        AI_TAG_LOCAL_ONLY = 'local_only',
+        AI_TAG_EXCLUSIVE = 'exclusive';
+
+    /**
+     * User-facing reason for a suggestion status.
+     *
+     * @param string $status one of the AI_TAG_* constants
+     * @return string
+     */
+    public static function aiTagStatusText($status)
+    {
+        switch ($status) {
+            case self::AI_TAG_OK:
+                return '';
+            case self::AI_TAG_PRESENT:
+                return __('already on the event');
+            case self::AI_TAG_NEEDS_TAG_EDITOR:
+                return __('unknown tag, creating it needs the tag editor permission');
+            case self::AI_TAG_UNKNOWN_CLUSTER:
+                return __('no galaxy cluster with this name');
+            case self::AI_TAG_RESTRICTED:
+                return __('tag reserved for another organisation or user');
+            case self::AI_TAG_LOCAL_ONLY:
+                return __('tag can only be attached as a local tag');
+            case self::AI_TAG_EXCLUSIVE:
+                return __('not allowed by taxonomy exclusivity');
+        }
+        return (string)$status;
+    }
+
+    /**
+     * Pure classification of the AI module's tag suggestions against what the
+     * instance holds: one row per distinct name (case-insensitive, first
+     * spelling kept), in the module's order. No lookups happen here; the
+     * caller supplies what it found.
+     *
+     * A galaxy-cluster name (`misp-galaxy:…`) is bound through its cluster:
+     * with a cluster it is attachable even without a tag row (the attach
+     * creates the tag from the cluster), without a cluster and without a tag
+     * row it is refused rather than created as a bare galaxy-looking tag.
+     *
+     * @param array $names the suggested names, in order
+     * @param array $tags existing tags keyed by lower-cased name:
+     *        [id, name, colour, is_galaxy, local_only, usable]
+     * @param array $clusters visible galaxy clusters keyed by lower-cased
+     *        tag_name: [id, local_only]
+     * @param array $eventTagNames names of the tags already on the event
+     * @param bool $canCreate whether unknown tags may be created (perm_tag_editor)
+     * @param bool $local whether the attach will be local
+     * @param callable|null $exclusive fn(string $name, array $eventTagNames): bool,
+     *        the taxonomy exclusivity check; null skips it
+     * @return array rows: name, colour (null when unknown), exists, is_galaxy,
+     *         cluster_id, tag_id, status, selectable, reason
+     */
+    public static function classifyAiTagSuggestions(array $names, array $tags, array $clusters, array $eventTagNames, $canCreate, $local, ?callable $exclusive = null)
+    {
+        App::uses('Tag', 'Model');
+        $present = [];
+        foreach ($eventTagNames as $eventTagName) {
+            $present[mb_strtolower($eventTagName)] = true;
+        }
+        $rows = [];
+        $seen = [];
+        foreach ($names as $name) {
+            if (!is_string($name)) {
+                continue;
+            }
+            $name = trim($name);
+            if ($name === '') {
+                continue;
+            }
+            $key = mb_strtolower($name);
+            if (isset($seen[$key])) {
+                continue;
+            }
+            $seen[$key] = true;
+            $tag = $tags[$key] ?? null;
+            $cluster = $clusters[$key] ?? null;
+            $row = [
+                'name' => $tag ? $tag['name'] : $name,
+                'colour' => $tag ? $tag['colour'] : null,
+                'exists' => (bool)$tag,
+                'is_galaxy' => $tag ? !empty($tag['is_galaxy']) : (bool)preg_match(Tag::RE_GALAXY, $name),
+                'cluster_id' => $cluster ? (int)$cluster['id'] : null,
+                'tag_id' => $tag ? (int)$tag['id'] : null,
+                'status' => self::AI_TAG_OK,
+            ];
+            if (isset($present[$key])) {
+                $row['status'] = self::AI_TAG_PRESENT;
+            } elseif ($tag) {
+                if (empty($tag['usable'])) {
+                    $row['status'] = self::AI_TAG_RESTRICTED;
+                } elseif (!empty($tag['local_only']) && !$local) {
+                    $row['status'] = self::AI_TAG_LOCAL_ONLY;
+                }
+            } elseif ($cluster) {
+                if (!empty($cluster['local_only']) && !$local) {
+                    $row['status'] = self::AI_TAG_LOCAL_ONLY;
+                }
+            } elseif ($row['is_galaxy']) {
+                $row['status'] = self::AI_TAG_UNKNOWN_CLUSTER;
+            } elseif (!$canCreate) {
+                $row['status'] = self::AI_TAG_NEEDS_TAG_EDITOR;
+            }
+            if ($row['status'] === self::AI_TAG_OK && $exclusive !== null && !$exclusive($row['name'], $eventTagNames)) {
+                $row['status'] = self::AI_TAG_EXCLUSIVE;
+            }
+            $row['selectable'] = $row['status'] === self::AI_TAG_OK;
+            $row['reason'] = self::aiTagStatusText($row['status']);
+            $rows[] = $row;
+        }
+        return $rows;
+    }
+
+    /**
+     * The counts of an aiAttachTags() run as one sentence.
+     *
+     * @param array $result what aiAttachTags() returned
+     * @return string
+     */
+    public static function aiTagResultMessage(array $result)
+    {
+        $attached = (int)($result['attached'] ?? 0);
+        $created = (int)($result['created'] ?? 0);
+        $skipped = (int)($result['skipped'] ?? 0);
+        $failed = (int)($result['failed'] ?? 0);
+        $parts = [];
+        $first = __n('%s tag attached', '%s tags attached', $attached, $attached);
+        if ($created) {
+            $first .= ' (' . __n('%s created', '%s created', $created, $created) . ')';
+        }
+        $parts[] = $first;
+        if ($skipped) {
+            $parts[] = __n('%s skipped (already present)', '%s skipped (already present)', $skipped, $skipped);
+        }
+        if ($failed) {
+            $parts[] = __n('%s failed', '%s failed', $failed, $failed);
+        }
+        $message = implode(', ', $parts) . '.';
+        if (!empty($result['local']) && $attached) {
+            $message .= ' ' . __('Attached as local tags: you cannot modify this event.');
+        }
+        if (!empty($result['provenance']['attached'])) {
+            $message .= ' ' . __('The event is marked ai-computer-assisted.');
+        }
+        if (!empty($result['provenance']['replaced'])) {
+            $message .= ' ' . __('Replaced %s.', implode(', ', $result['provenance']['replaced']));
+        }
+        return $message;
+    }
+
+    /**
+     * Classify tag names for an event as the given user: looks up the tag
+     * rows, the galaxy clusters the user can see, the tags already on the
+     * event and the taxonomy exclusivity, then hands over to
+     * classifyAiTagSuggestions(). Colours of unknown tags are the ones a
+     * quickAdd() would give them.
+     *
+     * @param array $user
+     * @param array $event with an Event key holding the id
+     * @param array $names
+     * @param bool $local whether the attach will be local
+     * @return array see classifyAiTagSuggestions()
+     */
+    public function aiClassifyTagNames(array $user, array $event, array $names, $local)
+    {
+        $eventId = (int)$event['Event']['id'];
+        $Tag = $this->EventTag->Tag; // loads the Tag class for the regex below
+        $keys = [];
+        $galaxyKeys = [];
+        foreach ($names as $name) {
+            if (!is_string($name) || trim($name) === '') {
+                continue;
+            }
+            $key = mb_strtolower(trim($name));
+            $keys[$key] = true;
+            if (preg_match(Tag::RE_GALAXY, $name)) {
+                $galaxyKeys[$key] = true;
+            }
+        }
+        $tags = [];
+        if (!empty($keys)) {
+            $found = $Tag->find('all', [
+                'conditions' => ['LOWER(Tag.name)' => array_keys($keys)],
+                'recursive' => -1,
+                'fields' => ['Tag.id', 'Tag.name', 'Tag.colour', 'Tag.is_galaxy', 'Tag.local_only', 'Tag.org_id', 'Tag.user_id'],
+            ]);
+            foreach ($found as $tag) {
+                $tag = $tag['Tag'];
+                $tag['usable'] = !empty($user['Role']['perm_site_admin']) || (
+                    in_array((int)$tag['org_id'], [0, (int)$user['org_id']], true) &&
+                    in_array((int)$tag['user_id'], [0, (int)$user['id']], true)
+                );
+                $tags[mb_strtolower($tag['name'])] = $tag;
+            }
+        }
+        $clusters = [];
+        if (!empty($galaxyKeys)) {
+            $GalaxyCluster = ClassRegistry::init('GalaxyCluster');
+            $found = $GalaxyCluster->fetchGalaxyClusters($user, [
+                'conditions' => ['LOWER(GalaxyCluster.tag_name)' => array_keys($galaxyKeys)],
+                'fields' => ['GalaxyCluster.id', 'GalaxyCluster.tag_name', 'Galaxy.local_only'],
+                'contain' => ['Galaxy'],
+            ]);
+            foreach ($found as $cluster) {
+                $clusters[mb_strtolower($cluster['GalaxyCluster']['tag_name'])] = [
+                    'id' => (int)$cluster['GalaxyCluster']['id'],
+                    'local_only' => !empty($cluster['Galaxy']['local_only']),
+                ];
+            }
+        }
+        $eventTagNames = $this->EventTag->find('column', [
+            'conditions' => ['EventTag.event_id' => $eventId],
+            'contain' => 'Tag',
+            'fields' => ['Tag.name'],
+            'recursive' => -1,
+        ]);
+        $Taxonomy = ClassRegistry::init('Taxonomy');
+        $exclusive = function ($name, array $tagNames) use ($Taxonomy) {
+            return $Taxonomy->checkIfNewTagIsAllowedByTaxonomy($name, $tagNames);
+        };
+        $rows = self::classifyAiTagSuggestions(
+            $names,
+            $tags,
+            $clusters,
+            $eventTagNames,
+            !empty($user['Role']['perm_tag_editor']),
+            (bool)$local,
+            $exclusive
+        );
+        foreach ($rows as $k => $row) {
+            if ($row['colour'] === null) {
+                $rows[$k]['colour'] = $Tag->tagColor($row['name']);
+            }
+        }
+        return $rows;
+    }
+
+    /**
+     * Ask the AI module for tags for an event and classify its answer
+     * (A3, synchronous: the suggestions are previewed, nothing is saved).
+     *
+     * @param array $user
+     * @param int $eventId
+     * @param bool $local whether an accept would attach local tags
+     * @return array {Tag: rows of classifyAiTagSuggestions(), provenance: the
+     *         ai-computer-assisted names the module sent along}
+     * @throws NotFoundException|Exception with a user-facing message
+     */
+    public function aiRecommendTags(array $user, $eventId, $local)
+    {
+        $event = $this->fetchSimpleEvent($user, $eventId);
+        if (empty($event)) {
+            throw new NotFoundException(__('Invalid event.'));
+        }
+        $data = $this->fetchEventForAi($user, $eventId);
+        if (empty($data)) {
+            throw new NotFoundException(__('Invalid event.'));
+        }
+        $this->Module = ClassRegistry::init('Module');
+        $results = $this->Module->queryAI('tag_suggest', $data);
+        // The two ai-computer-assisted names the module appends to a
+        // non-empty answer are provenance, not suggestions: they are not
+        // offered as rows; aiAttachTags() puts them on when a suggestion
+        // is accepted.
+        $split = self::splitAiTagNames(isset($results['Tag']) && is_array($results['Tag']) ? $results['Tag'] : []);
+        return [
+            'Tag' => $this->aiClassifyTagNames($user, $event, $split['other'], $local),
+            'provenance' => $split['provenance'],
+        ];
+    }
+
+    /**
+     * Attach accepted AI tag suggestions to an event as the given user. The
+     * names are classified again here, so what the client sends is bound by
+     * the same rules as what it was shown: tags already on the event are
+     * skipped, unknown tags are created (perm_tag_editor), galaxy-cluster
+     * names are attached through their cluster, and a global attach
+     * unpublishes the event once. The caller decides the local flag and the
+     * tagging permission.
+     *
+     * @param array $user
+     * @param array $event with an Event key holding the id
+     * @param array $names accepted tag names
+     * @param bool $local attach as local tags
+     * @return array attached, created, skipped, failed, errors (name => reason), local
+     * @throws Exception
+     */
+    public function aiAttachTags(array $user, array $event, array $names, $local)
+    {
+        $eventId = (int)$event['Event']['id'];
+        $local = (bool)$local;
+        $provenance = ['attached' => [], 'replaced' => [], 'skipped' => [], 'failed' => []];
+        $result = ['attached' => 0, 'created' => 0, 'skipped' => 0, 'failed' => 0, 'errors' => [], 'local' => $local, 'provenance' => $provenance];
+        // The provenance names are never suggestions (a client cannot pick
+        // them); they go on below, once a suggestion is attached.
+        $names = self::splitAiTagNames($names)['other'];
+        $rows = $this->aiClassifyTagNames($user, $event, $names, $local);
+        if (empty($rows)) {
+            return $result;
+        }
+        $Tag = $this->EventTag->Tag;
+        $Taxonomy = ClassRegistry::init('Taxonomy');
+        $Galaxy = null;
+        $log = $this->loadLog();
+        $eventTagNames = $this->EventTag->find('column', [
+            'conditions' => ['EventTag.event_id' => $eventId],
+            'contain' => 'Tag',
+            'fields' => ['Tag.name'],
+            'recursive' => -1,
+        ]);
+        $unpublish = false;
+        foreach ($rows as $row) {
+            $name = $row['name'];
+            if ($row['status'] === self::AI_TAG_PRESENT) {
+                $result['skipped']++;
+                continue;
+            }
+            if ($row['status'] !== self::AI_TAG_OK) {
+                $result['failed']++;
+                $result['errors'][$name] = $row['reason'];
+                continue;
+            }
+            // Tags accepted together are bound by exclusivity too.
+            if (!$Taxonomy->checkIfNewTagIsAllowedByTaxonomy($name, $eventTagNames)) {
+                $result['failed']++;
+                $result['errors'][$name] = self::aiTagStatusText(self::AI_TAG_EXCLUSIVE);
+                continue;
+            }
+            if ($row['cluster_id'] !== null) {
+                if ($Galaxy === null) {
+                    $Galaxy = ClassRegistry::init('Galaxy');
+                }
+                try {
+                    $outcome = $Galaxy->attachCluster($user, 'event', $event, $row['cluster_id'], $local);
+                } catch (Exception $e) {
+                    $result['failed']++;
+                    $result['errors'][$name] = $e->getMessage();
+                    continue;
+                }
+                if ($outcome === 'Cluster attached.') {
+                    $result['attached']++;
+                    if (!$row['exists']) {
+                        $result['created']++;
+                    }
+                    $eventTagNames[] = $name;
+                } elseif ($outcome === 'Cluster already attached.') {
+                    $result['skipped']++;
+                } else {
+                    $result['failed']++;
+                    $result['errors'][$name] = $outcome;
+                }
+                continue;
+            }
+            $tagId = $row['tag_id'];
+            $created = false;
+            if ($tagId === null) {
+                $tagId = $Tag->quickAdd($name);
+                if (!$tagId) {
+                    $result['failed']++;
+                    $result['errors'][$name] = __('the tag could not be created: %s', json_encode($Tag->validationErrors));
+                    continue;
+                }
+                $created = true;
+            }
+            $nothingToChange = false;
+            if (!$this->EventTag->attachTagToEvent($eventId, ['id' => $tagId, 'local' => $local], $nothingToChange)) {
+                $result['failed']++;
+                $result['errors'][$name] = __('the tag could not be attached');
+                continue;
+            }
+            if ($nothingToChange) {
+                $result['skipped']++;
+                continue;
+            }
+            $result['attached']++;
+            if ($created) {
+                $result['created']++;
+            }
+            $eventTagNames[] = $name;
+            if (!$local) {
+                $unpublish = true;
+            }
+            $log->createLogEntry(
+                $user,
+                'tag',
+                'Event',
+                $eventId,
+                sprintf('Attached%s tag (%s) "%s" to event (%s)', $local ? ' local' : '', $tagId, $name, $eventId),
+                sprintf('Event (%s) tagged as Tag (%s)%s', $eventId, $tagId, $local ? ' locally' : '')
+            );
+        }
+        if ($result['attached'] > 0) {
+            // What the analyst accepted was AI-suggested: mark the event
+            // (Module::AI_PROVENANCE_TAGS, same locality as the suggestions).
+            App::uses('Module', 'Model');
+            $result['provenance'] = $this->aiAttachResultTags($user, $eventId, ['Tag' => Module::AI_PROVENANCE_TAGS], $local);
+        }
+        if ($unpublish) {
+            $this->unpublishEvent($event);
+        }
+        return $result;
+    }
+
     //Once the data about the user is gathered from the appropriate sources, fetchEvent is called from the controller or background process.
     // Possible options:
     // eventid: single event ID
@@ -2577,6 +5790,19 @@ class Event extends AppModel
     // to: date string (YYYY-MM-DD)
     // includeAllTags: true will include the tags that are marked as non-exportable
     // includeAttachments: true will attach the attachments to the attributes in the data field
+    /**
+     * An event's children come back in insertion order, on every engine: no
+     * index hands it back unasked (the planner picks a different composite
+     * per event size), and API consumers read attributes[0] as the first one.
+     *
+     * @param string $alias
+     * @return string
+     */
+    private function childOrder($alias)
+    {
+        return $alias . '.id ASC';
+    }
+
     public function fetchEvent($user, $options = array(), $useCache = false)
     {
         if (!isset($user['org_id'])) {
@@ -2655,15 +5881,9 @@ class Event extends AppModel
                 $delegatedEventIDs = $this->__cachedelegatedEventIDs($user, $useCache);
                 $conditions['AND']['OR']['Event.id'] = $delegatedEventIDs;
             }
-            $attributeCondSelect = '(SELECT events.org_id FROM events WHERE events.id = Attribute.event_id)';
-            $objectCondSelect = '(SELECT events.org_id FROM events WHERE events.id = Object.event_id)';
-            $eventReportCondSelect = '(SELECT events.org_id FROM events WHERE events.id = EventReport.event_id)';
-            if (!$this->isMysql()) {
-                $schemaName = $this->getDataSource()->config['schema'];
-                $attributeCondSelect = sprintf('(SELECT "%s"."events"."org_id" FROM "%s"."events" WHERE "%s"."events"."id" = "Attribute"."event_id")', $schemaName, $schemaName, $schemaName);
-                $objectCondSelect = sprintf('(SELECT "%s"."events"."org_id" FROM "%s"."events" WHERE "%s"."events"."id" = "Object"."event_id")', $schemaName, $schemaName, $schemaName);
-                $eventReportCondSelect = sprintf('(SELECT "%s"."events"."org_id" FROM "%s"."events" WHERE "%s"."events"."id" = "EventReport"."event_id")', $schemaName, $schemaName, $schemaName);
-            }
+            $attributeCondSelect = $this->eventOwnerSubquery('Attribute');
+            $objectCondSelect = $this->eventOwnerSubquery('Object');
+            $eventReportCondSelect = $this->eventOwnerSubquery('EventReport');
             $conditionsAttributes['AND'][0]['OR'] = array(
                 array('AND' => array(
                     'Attribute.distribution >' => 0,
@@ -2673,10 +5893,10 @@ class Event extends AppModel
                     'Attribute.distribution' => 4,
                     'Attribute.sharing_group_id' => $sgids,
                 )),
-                $attributeCondSelect => $user['org_id']
+                $attributeCondSelect . ' = ' . (int)$user['org_id']
             );
 
-            $conditionsObjects['AND'][0]['OR'] = array(
+            $objectAclCondition = array('OR' => array(
                 array('AND' => array(
                     'Object.distribution >' => 0,
                     'Object.distribution !=' => 4,
@@ -2685,8 +5905,9 @@ class Event extends AppModel
                     'Object.distribution' => 4,
                     'Object.sharing_group_id' => $sgids,
                 )),
-                $objectCondSelect => $user['org_id']
-            );
+                $objectCondSelect . ' = ' . (int)$user['org_id']
+            ));
+            $conditionsObjects['AND'][0] = $objectAclCondition;
 
             $conditionsEventReport['AND'][0]['OR'] = array(
                 array('AND' => array(
@@ -2697,10 +5918,10 @@ class Event extends AppModel
                     'EventReport.distribution' => 4,
                     'EventReport.sharing_group_id' => $sgids,
                 )),
-                $eventReportCondSelect => $user['org_id']
+                $eventReportCondSelect . ' = ' . (int)$user['org_id']
             );
         }
-        if ($options['distribution']) {
+        if (isset($options['distribution'])) {
             $conditions['AND'][] = array('Event.distribution' => $options['distribution']);
             $conditionsAttributes['AND'][] = array('Attribute.distribution' => $options['distribution']);
             $conditionsObjects['AND'][] = array('Object.distribution' => $options['distribution']);
@@ -2771,7 +5992,7 @@ class Event extends AppModel
                     ${'conditions' . $softDeletable . 's'}['AND'][] = array(
                         'OR' => array(
                             'AND' => array(
-                                sprintf('(SELECT events.org_id FROM events WHERE events.id = %s.event_id)', $softDeletable) => $user['org_id'],
+                                $this->eventOwnerSubquery($softDeletable) . ' = ' . (int)$user['org_id'],
                                 "$softDeletable.deleted" => $options['deleted'],
                             ),
                             $deletion_subconditions
@@ -2799,7 +6020,7 @@ class Event extends AppModel
             if ($isSiteAdmin) {
                 $proposal_conditions = array('OR' => array('ShadowAttribute.deleted' => 1));
             } else {
-                $proposal_conditions['OR'][] = array('(SELECT events.org_id FROM events WHERE events.id = ShadowAttribute.event_id)' => $user['org_id']);
+                $proposal_conditions['OR'][] = $this->eventOwnerSubquery('ShadowAttribute') . ' = ' . (int)$user['org_id'];
             }
         }
         if ($options['idList'] && !$options['tags']) {
@@ -2815,6 +6036,16 @@ class Event extends AppModel
         if (!empty($options['to_ids']) || $options['to_ids'] === 0) {
             $conditionsAttributes['AND'][] = array('Attribute.to_ids' => $options['to_ids']);
         }
+        // Only these attributes and objects, each object with its attributes.
+        if (isset($options['elementIds'])) {
+            $attributeIds = array_values($options['elementIds']['attributes'] ?? []) ?: [-1];
+            $objectIds = array_values($options['elementIds']['objects'] ?? []) ?: [-1];
+            $conditionsAttributes['AND'][] = ['OR' => [
+                'Attribute.id' => $attributeIds,
+                'Attribute.object_id' => $objectIds,
+            ]];
+            $conditionsObjects['AND'][] = ['Object.id' => $objectIds];
+        }
 
         // removing this for now, we export the to_ids == 0 attributes too, since there is a to_ids field indicating it in the .xml
         // $conditionsAttributes['AND'] = array('Attribute.to_ids =' => 1);
@@ -2823,13 +6054,14 @@ class Event extends AppModel
 
         // do not expose all the data ...
         $fields = array('Event.id', 'Event.orgc_id', 'Event.org_id', 'Event.date', 'Event.threat_level_id', 'Event.info', 'Event.published', 'Event.uuid', 'Event.attribute_count', 'Event.analysis', 'Event.timestamp', 'Event.distribution', 'Event.proposal_email_lock', 'Event.user_id', 'Event.locked', 'Event.publish_timestamp', 'Event.first_publication', 'Event.sharing_group_id', 'Event.disable_correlation', 'Event.extends_uuid', 'Event.protected');
-        $fieldsAtt = array('Attribute.id', 'Attribute.type', 'Attribute.category', 'Attribute.value', 'Attribute.to_ids', 'Attribute.uuid', 'Attribute.event_id', 'Attribute.distribution', 'Attribute.timestamp', 'Attribute.comment', 'Attribute.sharing_group_id', 'Attribute.deleted', 'Attribute.disable_correlation', 'Attribute.object_id', 'Attribute.object_relation', 'Attribute.first_seen', 'Attribute.last_seen');
-        $fieldsShadowAtt = array('ShadowAttribute.id', 'ShadowAttribute.type', 'ShadowAttribute.category', 'ShadowAttribute.value', 'ShadowAttribute.to_ids', 'ShadowAttribute.uuid', 'ShadowAttribute.event_uuid', 'ShadowAttribute.event_id', 'ShadowAttribute.old_id', 'ShadowAttribute.comment', 'ShadowAttribute.org_id', 'ShadowAttribute.proposal_to_delete', 'ShadowAttribute.timestamp', 'ShadowAttribute.first_seen', 'ShadowAttribute.last_seen');
+        $fieldsAtt = array('Attribute.id', 'Attribute.type', 'Attribute.category', 'Attribute.value1_id', 'Attribute.value2_id', 'Attribute.to_ids', 'Attribute.uuid', 'Attribute.event_id', 'Attribute.distribution', 'Attribute.timestamp', 'Attribute.created', 'Attribute.comment', 'Attribute.sharing_group_id', 'Attribute.deleted', 'Attribute.disable_correlation', 'Attribute.object_id', 'Attribute.object_relation', 'Attribute.first_seen', 'Attribute.last_seen');
+        $fieldsShadowAtt = array('ShadowAttribute.id', 'ShadowAttribute.type', 'ShadowAttribute.category', 'ShadowAttribute.value1_id', 'ShadowAttribute.value2_id', 'ShadowAttribute.to_ids', 'ShadowAttribute.uuid', 'ShadowAttribute.event_uuid', 'ShadowAttribute.event_id', 'ShadowAttribute.old_id', 'ShadowAttribute.comment', 'ShadowAttribute.org_id', 'ShadowAttribute.proposal_to_delete', 'ShadowAttribute.timestamp', 'ShadowAttribute.first_seen', 'ShadowAttribute.last_seen');
         $fieldsOrg = array('id', 'name', 'uuid', 'local');
         $params = array(
             'conditions' => $conditions,
             'recursive' => 0,
             'fields' => $fields,
+            'valueKeys' => ['value'],
             'contain' => array(
                 'ThreatLevel' => array(
                         'fields' => array('ThreatLevel.name')
@@ -2837,24 +6069,24 @@ class Event extends AppModel
                 'Attribute' => array(
                     'fields' => $fieldsAtt,
                     'conditions' => $conditionsAttributes,
-                    'order' => false
+                    'order' => $this->childOrder('Attribute'),
                 ),
                 'Object' => array(
                     'conditions' => $conditionsObjects,
-                    'order' => false,
+                    'order' => $this->childOrder('Object'),
                 ),
                 'ShadowAttribute' => array(
                     'fields' => $fieldsShadowAtt,
                     'conditions' => $proposal_conditions,
                     'Org' => array('fields' => $fieldsOrg),
-                    'order' => false
+                    'order' => $this->childOrder('ShadowAttribute'),
                 ),
                 'EventTag' => array(
-                    'order' => false
+                    'order' => $this->childOrder('EventTag'),
                 ),
                 'EventReport' => array(
                     'conditions' => $conditionsEventReport,
-                    'order' => false,
+                    'order' => $this->childOrder('EventReport'),
                     'EventReportTag',
                 ),
                 'CryptographicKey'
@@ -2866,6 +6098,30 @@ class Event extends AppModel
             );
         }
         if ($flatten) {
+            if (!$isSiteAdmin) {
+                // flattened object attributes still have to pass the object ACL that the
+                // dropped Object contain would have enforced - that condition only. The
+                // rest of the contain (soft-delete state, the distribution filters) says
+                // which objects are listed, not which attributes may be seen.
+                $objectAcl = $this->subQueryGenerator(
+                    $this->Object,
+                    array(
+                        'fields' => array('Object.id'),
+                        'recursive' => -1,
+                        'conditions' => array(
+                            'Object.id = Attribute.object_id',
+                            $objectAclCondition,
+                        ),
+                    ),
+                    'Attribute.object_id'
+                );
+                $params['contain']['Attribute']['conditions']['AND'][] = array(
+                    'OR' => array(
+                        'Attribute.object_id' => 0,
+                        $objectAcl[0],
+                    ),
+                );
+            }
             unset($params['contain']['Object']);
         }
         if ($options['noEventReports']) {
@@ -2894,6 +6150,15 @@ class Event extends AppModel
                 'Event',
                 ['id', 'info', 'analysis', 'threat_level_id', 'distribution', 'timestamp', 'publish_timestamp']
             );
+            // id breaks ties as on the id query (filterEventIds), so a restSearch reply keeps the order its page was cut by
+            if (!empty($params['order']) && !preg_grep('/^Event\.id /', $params['order'])) {
+                $params['order'][] = 'Event.id ' . explode(' ', end($params['order']))[1];
+            }
+        } else {
+            // No order asked for. MySQL answers an id lookup in id order off
+            // the primary key; PostgreSQL answers in heap order, which an
+            // UPDATE reshuffles.
+            $params['order'] = $this->isMysql() ? false : 'Event.id ASC';
         }
         $results = $this->find('all', $params);
         if (empty($results)) {
@@ -2908,7 +6173,7 @@ class Event extends AppModel
         }
         if (
             $options['includeServerCorrelations'] &&
-            (!$isSiteAdmin && $user['org_id'] != Configure::read('MISP.host_org_id') && !Configure::read('MISP.show_server_correlations_for_all_users', false))
+            (!$isSiteAdmin && $user['org_id'] != Configure::read('MISP.host_org_id') && !Configure::read('MISP.show_server_correlations_for_all_users'))
         ) {
             $options['includeServerCorrelations'] = false; // not permission to see server correlations
         }
@@ -2932,12 +6197,16 @@ class Event extends AppModel
             $options['allow_proposal_blocking'] = false; // proposal blocking is not enabled
         }
 
+        // A subset much smaller than its event reads its own tags and references
+        // by id; otherwise the event's are read whole, which is cheaper.
+        $loadedOnly = isset($options['elementIds'])
+            && count($results[0]['Attribute'] ?? []) * 4 < (int)$results[0]['Event']['attribute_count'];
         if (!$options['metadata']) {
-            $this->__attachAttributeTags($results, $options['excludeLocalTags']);
+            $this->__attachAttributeTags($results, $options['excludeLocalTags'], $loadedOnly);
         }
 
         if (!$options['metadata'] && !$flatten) {
-            $this->__attachReferences($results);
+            $this->__attachReferences($results, $loadedOnly);
         }
 
         foreach ($results as &$event) {
@@ -3001,7 +6270,6 @@ class Event extends AppModel
                 if (!empty($options['includeRelatedTags'])) {
                     $event = $this->includeRelatedTags($event, $options);
                 }
-                //$event['RelatedShadowAttribute'] = $this->getRelatedAttributes($user, $event['Event']['id'], true);
             }
             if (!empty($options['includeScoresOnEvent'])) {
                 // $event = $this->DecayingModel->attachBaseScoresToEvent($user, $event);
@@ -3242,7 +6510,7 @@ class Event extends AppModel
 
     private function __pruneUnknownClusters(array &$event, array $user)
     {
-        if (!Configure::read('MISP.hide_unknown_cluster', true) || $user['Role']['perm_sync']) {
+        if (!(Configure::read('MISP.hide_unknown_cluster') ?? true) || $user['Role']['perm_sync']) {
             return;
         }
         foreach ($event['EventTag'] as $i => $eventTag) {
@@ -3519,11 +6787,14 @@ class Event extends AppModel
     // accepts an attribute array and a list of blocked tags. Returns the attribute array with the blocked attributes cleaned out.
     private function __filterBlockedAttributesFromContainer($container, $blockedTags)
     {
+        // looked up per attribute tag, and a tag pattern can block thousands of ids
+        $blockedTags = $this->__tagIdSet($blockedTags);
         foreach ($container as $key => $attribute) {
             if (!empty($attribute['AttributeTag'])) {
                 foreach ($attribute['AttributeTag'] as $at) {
-                    if (in_array($at['tag_id'], $blockedTags)) {
+                    if (isset($blockedTags[$at['tag_id']])) {
                         unset($container[$key]);
+                        break;
                     }
                 }
             }
@@ -3535,17 +6806,35 @@ class Event extends AppModel
     // accepts an event-report array and a list of blocked tags. Returns the event-report array with the blocked reports cleaned out.
     private function __filterBlockedEventReportsFromContainer($container, $blockedTags)
     {
+        $blockedTags = $this->__tagIdSet($blockedTags);
         foreach ($container as $key => $eventReport) {
             if (!empty($eventReport['EventReportTag'])) {
                 foreach ($eventReport['EventReportTag'] as $ev) {
-                    if (in_array($ev['tag_id'], $blockedTags)) {
+                    if (isset($blockedTags[$ev['tag_id']])) {
                         unset($container[$key]);
+                        break;
                     }
                 }
             }
         }
         $container = array_values($container);
         return $container;
+    }
+
+    /**
+     * @param array $tagIds
+     * @return array the numeric ids as keys; anything else never matches a tag id
+     */
+    private function __tagIdSet(array $tagIds)
+    {
+        $set = [];
+        foreach ($tagIds as $tagId) {
+            if (is_numeric($tagId)) {
+                // canonical form, as the database compares it: '08482' is tag 8482
+                $set[(string)($tagId + 0)] = true;
+            }
+        }
+        return $set;
     }
 
     public function set_filter_sharing_group(&$params, $conditions, $options)
@@ -3677,7 +6966,11 @@ class Event extends AppModel
                 $params['uuid'] = $this->convert_filters($params['uuid']);
                 if (!empty($params['uuid']['OR'])) {
                     $subQueryOptions = array(
-                        'conditions' => array('Attribute.uuid' => $params['uuid']['OR']),
+                        'conditions' => $this->visibleElementConditions(
+                            $options['user'],
+                            'Attribute',
+                            array('Attribute.uuid' => $params['uuid']['OR'])
+                        ),
                         'fields' => array('event_id')
                     );
                     $attributeSubquery = $this->subQueryGenerator($this->Attribute, $subQueryOptions, 'Event.id');
@@ -3690,7 +6983,11 @@ class Event extends AppModel
                 }
                 if (!empty($params['uuid']['NOT'])) {
                     $subQueryOptions = array(
-                        'conditions' => array('Attribute.uuid' => $params['uuid']['NOT']),
+                        'conditions' => $this->visibleElementConditions(
+                            $options['user'],
+                            'Attribute',
+                            array('Attribute.uuid' => $params['uuid']['NOT'])
+                        ),
                         'fields' => array('event_id')
                     );
                     $attributeSubquery = $this->subQueryGenerator($this->Attribute, $subQueryOptions, 'Event.id');
@@ -3960,10 +7257,12 @@ class Event extends AppModel
             }
 
             if ($options['context'] !== 'Attribute') {
+                // An object's attributes are in its event, so its value subquery takes the bound too
+                $eventIds = $this->eventIdBound($params);
                 foreach (['OR', 'AND', 'NOT'] as $operand) {
                     if (!empty($params[$options['filter']][$operand])) {
                         $values = $params[$options['filter']][$operand];
-                        $conditions = $this->add_value_filter_subquery($conditions, $operand, $values, $options);
+                        $conditions = $this->add_value_filter_subquery($conditions, $operand, $values, $options, $eventIds);
                         unset($params[$options['filter']][$operand]);
                     }
                 }
@@ -3975,18 +7274,170 @@ class Event extends AppModel
         return $conditions;
     }
 
+    /**
+     * Attributes whose value1 or value2 is an address or CIDR overlapping one
+     * of the filter's: inside it or holding it.
+     *
+     * @param array $params
+     * @param array $conditions
+     * @param array $options
+     * @return array
+     * @throws BadRequestException For a term that is not an address or CIDR.
+     */
+    public function set_filter_value_cidr(&$params, $conditions, $options)
+    {
+        if (empty($params['value_cidr'])) {
+            return $conditions;
+        }
+        $filter = $this->convert_filters($params['value_cidr']);
+        $ranges = [];
+        foreach (['OR', 'AND', 'NOT'] as $operand) {
+            foreach ((array)($filter[$operand] ?? []) as $term) {
+                $range = is_scalar($term) ? ValueFacetTool::ipRange(trim((string)$term)) : null;
+                if ($range === null) {
+                    throw new BadRequestException(__(
+                        'Invalid value_cidr filter: `%s` is not an IP address or CIDR block.',
+                        is_scalar($term) ? (string)$term : JsonTool::encode($term)
+                    ));
+                }
+                $ranges[$operand][] = $range;
+            }
+        }
+        $AttributeValue = $this->Attribute->loadAttributeValue();
+        if ($options['context'] === 'Attribute') {
+            if (!empty($ranges['OR'])) {
+                $conditions['AND'][] = $AttributeValue->cidrCondition($ranges['OR'], 'Attribute');
+            }
+            foreach ($ranges['AND'] ?? [] as $range) {
+                $conditions['AND'][] = $AttributeValue->cidrCondition([$range], 'Attribute');
+            }
+            if (!empty($ranges['NOT'])) {
+                $conditions['AND'][] = $AttributeValue->cidrCondition($ranges['NOT'], 'Attribute', true);
+            }
+            return $conditions;
+        }
+        $eventIds = $this->eventIdBound($params);
+        $match = function (array $ranges) use ($AttributeValue) {
+            return $AttributeValue->cidrCondition($ranges, 'Attribute');
+        };
+        foreach (['OR', 'AND', 'NOT'] as $operand) {
+            if (!empty($ranges[$operand])) {
+                $conditions = $this->add_value_filter_subquery($conditions, $operand, $ranges[$operand], $options, $eventIds, $match);
+            }
+        }
+        return $conditions;
+    }
+
+    /**
+     * Attributes whose value1 or value2 holds one of the search texts: from
+     * the start of a word on MySQL, anywhere on PostgreSQL.
+     *
+     * @param array $params
+     * @param array $conditions
+     * @param array $options
+     * @return array
+     * @throws BadRequestException For a term that is not a search text.
+     */
+    public function set_filter_value_search(&$params, $conditions, $options)
+    {
+        if (empty($params['value_search'])) {
+            return $conditions;
+        }
+        $filter = $this->convert_filters($params['value_search']);
+        $texts = [];
+        foreach (['OR', 'AND', 'NOT'] as $operand) {
+            foreach ((array)($filter[$operand] ?? []) as $term) {
+                if (!is_scalar($term) || (string)$term === '' || !mb_check_encoding((string)$term, 'UTF-8')) {
+                    throw new BadRequestException(__(
+                        'Invalid value_search filter: `%s` is not a search text.',
+                        is_scalar($term) ? (string)$term : JsonTool::encode($term)
+                    ));
+                }
+                $texts[$operand][] = (string)$term;
+            }
+        }
+        $AttributeValue = $this->Attribute->loadAttributeValue();
+        $eventIds = $this->eventIdBound($params);
+        $bounded = $eventIds !== null;
+        if ($options['context'] === 'Attribute') {
+            if (!empty($texts['OR'])) {
+                $conditions['AND'][] = $AttributeValue->searchCondition($texts['OR'], 'Attribute', false, $bounded);
+            }
+            foreach ($texts['AND'] ?? [] as $text) {
+                $conditions['AND'][] = $AttributeValue->searchCondition([$text], 'Attribute', false, $bounded);
+            }
+            if (!empty($texts['NOT'])) {
+                $conditions['AND'][] = $AttributeValue->searchCondition($texts['NOT'], 'Attribute', true, $bounded);
+            }
+            return $conditions;
+        }
+        $match = function (array $texts) use ($AttributeValue, $bounded) {
+            return $AttributeValue->searchCondition($texts, 'Attribute', false, $bounded);
+        };
+        foreach (['OR', 'AND', 'NOT'] as $operand) {
+            if (!empty($texts[$operand])) {
+                $conditions = $this->add_value_filter_subquery($conditions, $operand, $texts[$operand], $options, $eventIds, $match);
+            }
+        }
+        return $conditions;
+    }
+
+    /**
+     * The events an eventid filter limits the search to, when it lists a few
+     * of them by id. A value condition tied to them reads the dictionary per
+     * attribute rather than scanning it ahead of the search.
+     *
+     * @param array $params
+     * @return int[]|null
+     */
+    public function eventIdBound(array $params)
+    {
+        if (empty($params['eventid']) || $params['eventid'] === 'all') {
+            return null;
+        }
+        $filter = $this->convert_filters($params['eventid']);
+        if (empty($filter['OR']) || count($filter['OR']) > ValueConditionRewriter::BOUND) {
+            return null;
+        }
+        $ids = [];
+        foreach ($filter['OR'] as $id) {
+            if (!is_int($id) && !ctype_digit((string)$id)) {
+                return null;
+            }
+            $ids[] = (int)$id;
+        }
+        return $ids;
+    }
+
     private function add_value_filter_subquery(
       $conditions,
       $operand,
       $values,
-      $options
+      $options,
+      $eventIds = null,
+      ?callable $match = null
     ) {
+        $match = $match ?? function (array $values) {
+            $sub_filter = ['OR' => $values];
+            $subconditions_value1 = $this->generic_add_filter([], $sub_filter, ['Attribute.value1']);
+            $sub_filter = ['OR' => $values];
+            $subconditions_value2 = $this->generic_add_filter([], $sub_filter, ['Attribute.value2']);
+            return [
+                'OR' => [
+                    ...$subconditions_value1['AND'],
+                    ...$subconditions_value2['AND'],
+                ],
+            ];
+        };
+        $scope = $eventIds === null ? [] : ['Attribute.event_id' => $eventIds];
         $lookup_field = null;
         $field = null;
         switch ($options['context']) {
             case 'Object':
                 $lookup_field = 'Object.id';
                 $field = 'object_id';
+                // Redundant, but it lets a selective value be read before the objects
+                $scope['Attribute.object_id !='] = 0;
                 break;
             case 'Event':
                 $lookup_field = 'Event.id';
@@ -3998,17 +7449,8 @@ class Event extends AppModel
         switch ($operand) {
             case 'OR':
             case 'NOT':
-                $sub_filter = ['OR' => $values];
-                $subconditions_value1 = $this->generic_add_filter([], $sub_filter, ['Attribute.value1']);
-                $sub_filter = ['OR' => $values];
-                $subconditions_value2 = $this->generic_add_filter([], $sub_filter, ['Attribute.value2']);
                 $subquery_options = [
-                  'conditions' => [
-                    'OR' => [
-                      ...$subconditions_value1['AND'],
-                      ...$subconditions_value2['AND'],
-                    ],
-                  ],
+                  'conditions' => $this->visibleElementConditions($options['user'], 'Attribute', $scope + $match($values)),
                   'fields' => [
                     $field,
                   ],
@@ -4019,27 +7461,20 @@ class Event extends AppModel
                   $lookup_field,
                   $operand === 'NOT'
                 );
-                // Check if value1/value2 indices exist, this will not be the case when high performance indexing is enabled. Gracefully fall back to whatever the query planner suggests
-                if ($this->checkNamedIndexExists('attributes', 'value1') && $this->checkNamedIndexExists('attributes', 'value2')) {
-                    $subQuery[0] = explode('WHERE', $subQuery[0]);
-                    $subQuery[0][0] .= ' USE INDEX (value1, value2) ';
-                    $subQuery[0] = implode('WHERE', $subQuery[0]);
-                }
                 $conditions['AND'][] = $subQuery;
+                if ($operand === 'NOT' && $options['context'] === 'Object') {
+                    // An object matches through its attributes, also when negated
+                    $conditions['AND'][] = $this->subQueryGenerator(
+                      $this->Attribute,
+                      ['conditions' => ['Attribute.object_id !=' => 0], 'fields' => [$field]],
+                      $lookup_field
+                    );
+                }
                 break;
             case 'AND':
                 foreach ($values as $v) {
-                    $sub_filter = ['OR' => $v];
-                    $subconditions_value1 = $this->generic_add_filter([], $sub_filter, ['Attribute.value1']);
-                    $sub_filter = ['OR' => $v];
-                    $subconditions_value2 = $this->generic_add_filter([], $sub_filter, ['Attribute.value2']);
                     $subquery_options = [
-                      'conditions' => [
-                        'OR' => [
-                          ...$subconditions_value1['AND'],
-                          ...$subconditions_value2['AND'],
-                        ],
-                      ],
+                      'conditions' => $this->visibleElementConditions($options['user'], 'Attribute', $scope + $match([$v])),
                       'fields' => [
                         $field,
                       ],
@@ -4049,18 +7484,139 @@ class Event extends AppModel
                       $subquery_options,
                       $lookup_field
                     );
-                    // Check if value1/value2 indices exist, this will not be the case when high performance indexing is enabled. Gracefully fall back to whatever the query planner suggests
-                    if ($this->checkNamedIndexExists('attributes', 'value1') && $this->checkNamedIndexExists('attributes', 'value2')) {
-                        $subQuery[0] = explode('WHERE', $subQuery[0]);
-                        $subQuery[0][0] .= ' USE INDEX (value1, value2) ';
-                        $subQuery[0] = implode('WHERE', $subQuery[0]);
-                    }
                     $conditions['AND'][] = $subQuery;
                 }
                 break;
         }
 
         return $conditions;
+    }
+
+    /**
+     * Narrows a subquery on attributes or objects to the elements the user can
+     * see, by the rules of MispAttribute::buildConditions(). The outer query
+     * has already checked that the event holding them is visible.
+     *
+     * @param array $user
+     * @param string $alias Attribute or Object
+     * @param array $conditions on the element
+     * @return array
+     */
+    public function visibleElementConditions(array $user, $alias, array $conditions)
+    {
+        if ($user['Role']['perm_site_admin']) {
+            return $conditions;
+        }
+        $sgIds = $this->SharingGroup->authorizedIds($user);
+        $rules = [$this->elementDistributionRules($alias, $sgIds)];
+        if ($alias === 'Attribute') {
+            $rules[] = ['OR' => [
+                'Attribute.object_id' => 0,
+                $this->subQueryGenerator($this->Object, [
+                    'fields' => ['Object.id'],
+                    'conditions' => $this->elementDistributionRules('Object', $sgIds),
+                ], 'Attribute.object_id'),
+            ]];
+        }
+        // fetchEvent() hands soft-deleted elements to sync users that ask
+        if (!$user['Role']['perm_sync']) {
+            $rules[] = [$alias . '.deleted' => 0];
+        }
+        $ownEvents = $this->subQueryGenerator($this, [
+            'alias' => 'OwnEvent',
+            'fields' => ['OwnEvent.id'],
+            'conditions' => ['OwnEvent.org_id' => $user['org_id']],
+        ], $alias . '.event_id');
+        return [$conditions, ['OR' => [$ownEvents, ['AND' => $rules]]]];
+    }
+
+    /**
+     * Events holding an attribute that the user can see and that carries one
+     * of the tags.
+     *
+     * @param array $user
+     * @param array $tagIds
+     * @return array
+     */
+    public function visibleAttributeTagSubquery(array $user, array $tagIds)
+    {
+        return $this->subQueryGenerator($this->Attribute->AttributeTag, [
+            'fields' => ['AttributeTag.event_id'],
+            'conditions' => $this->visibleAttributeTagConditions($user, $tagIds),
+        ], 'Event.id');
+    }
+
+    /**
+     * Ids of the events holding an attribute that the user can see and that
+     * carries one of the tags.
+     *
+     * @param array $user
+     * @param array $tagIds
+     * @return array
+     */
+    public function visibleAttributeTagEventIds(array $user, array $tagIds)
+    {
+        return $this->Attribute->AttributeTag->find('column', [
+            'fields' => ['AttributeTag.event_id'],
+            'conditions' => $this->visibleAttributeTagConditions($user, $tagIds),
+            'unique' => true,
+        ]);
+    }
+
+    /**
+     * @param array $user
+     * @param array $tagIds
+     * @return array conditions on AttributeTag
+     */
+    private function visibleAttributeTagConditions(array $user, array $tagIds)
+    {
+        $conditions = ['AttributeTag.tag_id' => $tagIds];
+        if (!$user['Role']['perm_site_admin']) {
+            // Driven by the tag rows, one primary key probe each: driven by the
+            // attributes, MariaDB walked every attribute of every visible event
+            $conditions[] = $this->subQueryGenerator($this->Attribute, [
+                'fields' => ['Attribute.id'],
+                'conditions' => $this->visibleElementConditions(
+                    $user, 'Attribute', ['Attribute.id = AttributeTag.attribute_id']
+                ),
+            ], 'AttributeTag.attribute_id');
+        }
+        return $conditions;
+    }
+
+    /**
+     * @param string $alias
+     * @param array $sgIds
+     * @return array
+     */
+    private function elementDistributionRules($alias, array $sgIds)
+    {
+        return ['OR' => [
+            $alias . '.distribution' => [1, 2, 3, 5],
+            'AND' => [
+                $alias . '.distribution' => 4,
+                $alias . '.sharing_group_id' => $sgIds,
+            ],
+        ]];
+    }
+
+    /**
+     * A correlated subquery reading the owning event's org_id, spelled for this
+     * connection.
+     *
+     * Four call sites used to carry this twice - once bare for MySQL and once
+     * quoted and schema-qualified for PostgreSQL. name() spells the quoting on
+     * either engine, so the only thing left to decide is whether the connection
+     * names a schema at all, which is a configuration question rather than an
+     * engine one. The qualification is needed because the driver does not reach
+     * inside a hand-written condition string to add it.
+     *
+     * @param string $alias The model alias whose event_id is being joined on.
+     * @return string
+     */
+    private function eventOwnerSubquery($alias)
+    {
+        return $this->correlatedLookup('events', 'org_id', $alias, 'event_id');
     }
 
     public function set_filter_object_name(&$params, $conditions, $options) {
@@ -4150,12 +7706,19 @@ class Event extends AppModel
                 'attribute_timestamp' => array(
                     'Attribute.timestamp'
                 ),
+                'attribute_created' => array(
+                    'Attribute.created'
+                ),
             );
             foreach ($filters[$options['filter']] as $f) {
                 $conditions = $this->Attribute->setTimestampConditions($params[$options['filter']], $conditions, $f);
                 if (!empty($options['pop'])) {
                     unset($params[$options['filter']]);
                 }
+            }
+            // Attributes from before MISP 3.0 hold 0: no creation time to match.
+            if ($options['filter'] === 'attribute_created') {
+                $conditions['AND'][] = array('Attribute.created >' => 0);
             }
         }
         return $conditions;
@@ -4493,7 +8056,7 @@ class Event extends AppModel
             $sg = $this->SharingGroup->captureSG($element['SharingGroup'], $user, $server);
             unset($element['SharingGroup']);
         } elseif (isset($element['sharing_group_id'])) {
-            $sg = $this->SharingGroup->checkIfAuthorised($user, $element['sharing_group_id']) ? $element['sharing_group_id'] : false;
+            $sg = $this->SharingGroup->authorisedIdFromInput($user, $element['sharing_group_id']);
         } else {
             $sg = false;
         }
@@ -4503,6 +8066,29 @@ class Event extends AppModel
         }
         $element['sharing_group_id'] = $sg;
         return $element;
+    }
+
+    /**
+     * Is the creator organisation that _add() will store the user's own? With $fromXml, __captureObjects()
+     * takes it from `Orgc`, else from `orgc`, and only otherwise keeps `orgc_id`.
+     * @param array $event
+     * @param array $user
+     * @param bool $fromXml
+     * @return bool
+     */
+    private function __isOwnCreatorOrg(array $event, array $user, $fromXml)
+    {
+        if ($fromXml && (isset($event['Orgc']) || isset($event['orgc']))) {
+            $org = $event['Orgc'] ?? $event['orgc'];
+            if (!is_array($org)) {
+                return $org === $user['Organisation']['name'];
+            }
+            if (empty($org['uuid'])) {
+                return ($org['name'] ?? null) === $user['Organisation']['name'];
+            }
+            return strtolower((string)$org['uuid']) === strtolower($user['Organisation']['uuid']);
+        }
+        return !isset($event['orgc_id']) || $event['orgc_id'] == $user['org_id'];
     }
 
     /**
@@ -4616,6 +8202,7 @@ class Event extends AppModel
      */
     public function captureTagWithCache(array $tag, array $user, array &$capturedTags)
     {
+        $tag['name'] = LegacyStixIngest::current()->tagName($tag['name']);
         $tagName = $tag['name'];
         if (isset($capturedTags[$tagName])) {
             $tagId = $capturedTags[$tagName];
@@ -4724,7 +8311,15 @@ class Event extends AppModel
 
         if ($isXml) {
             App::uses('Xml', 'Utility');
-            $dataArray = Xml::toArray(Xml::build($data));
+            // The uploaded file's *content* is a document, never a locator.
+            // Xml::build() would otherwise treat a body of `/etc/passwd` or
+            // `http://10.0.0.1/` as something to read or fetch and then import,
+            // and its readFile guard does not cover the https branch (operator
+            // precedence). Refuse anything that is not a document first.
+            if (strpos($data, '<') === false) {
+                throw new Exception("File does not contain an XML document");
+            }
+            $dataArray = Xml::toArray(Xml::build($data, ['readFile' => false]));
         } else {
             $dataArray = $this->jsonDecode($data);
             if (isset($dataArray['response'][0])) {
@@ -4847,10 +8442,12 @@ class Event extends AppModel
      * @param int|null $jobId
      * @param int $created_id
      * @param array $validationErrors
+     * @param string|bool $fingerprint Of the key that verified a protected event's signature, or true when the caller trusts the input
+     * @param array|null $feed Feed the event was fetched from
      * @return bool|int|string True when new event was created, int when event with the same uuid already exists, string when validation errors
      * @throws Exception
      */
-    public function _add(array &$data, $fromXml, array $user, $org_id = 0, $passAlong = null, $fromPull = false, $jobId = null, &$created_id = 0, &$validationErrors = array(), $fingerprint = false)
+    public function _add(array &$data, $fromXml, array $user, $org_id = 0, $passAlong = null, $fromPull = false, $jobId = null, &$created_id = 0, &$validationErrors = array(), $fingerprint = false, $feed = null)
     {
         if (Configure::read('MISP.enableEventBlocklisting') !== false && isset($data['Event']['uuid'])) {
             if (!isset($this->EventBlocklist)) {
@@ -4880,14 +8477,9 @@ class Event extends AppModel
             if (empty($fingerprint)) {
                 throw new MethodNotAllowedException(__('Cannot add a protected event via the API, without the input being signed properly.'));
             }
-            $found = false;
             // Does any of the event\'s keys match the fingerprint?
-            foreach ($data['Event']['CryptographicKey'] as $key) {
-                if ($key['fingerprint'] === $fingerprint) {
-                    $found = true;
-                }
-            }
-            if (!$found) {
+            $listed = array_column($data['Event']['CryptographicKey'], 'fingerprint');
+            if ($fingerprint !== true && !in_array($fingerprint, $listed, true)) {
                 throw new MethodNotAllowedException(__('Cannot add the protected event, whilst the input was signed, the signing key was not found in the event\'s approved list of fingerprints..'));
             }
         }
@@ -4905,14 +8497,9 @@ class Event extends AppModel
         // Moved out of if (!$fromXML), since we might get a restful event without the orgc/timestamp set
         if (!isset($data['Event']['orgc_id']) && !isset($data['Event']['orgc'])) {
             $data['Event']['orgc_id'] = $data['Event']['org_id'];
-        } else {
-            $orgc_id = $data['Event']['orgc_id'] ?? null;
-            $orgc_uuid = $data['Event']['Orgc']['uuid'] ?? null;
-            if (!$user['Role']['perm_sync'] && !$user['Role']['perm_site_admin']) {
-                if ($orgc_uuid != $user['Organisation']['uuid'] && $orgc_id != $user['org_id']) {
-                    throw new MethodNotAllowedException('Event cannot be created as you are not a member of the creator organisation.');
-                }
-            }
+        }
+        if (!$user['Role']['perm_sync'] && !$user['Role']['perm_site_admin'] && !$this->__isOwnCreatorOrg($data['Event'], $user, $fromXml)) {
+            throw new MethodNotAllowedException('Event cannot be created as you are not a member of the creator organisation.');
         }
         if (!Configure::check('MISP.enableOrgBlocklisting') || Configure::read('MISP.enableOrgBlocklisting') !== false) {
             if (!isset($data['Event']['Orgc']['uuid'])) {
@@ -5029,6 +8616,7 @@ class Event extends AppModel
             if (!empty($data['Event']['EventTag'])) {
                 $toSave = [];
                 foreach ($data['Event']['EventTag'] as $et) {
+                    unset($et['id'], $et[$this->EventTag->alias]);
                     $et['event_id'] = $this->id;
                     $toSave[] = $et;
                 }
@@ -5047,14 +8635,16 @@ class Event extends AppModel
 
             if (!empty($data['Event']['Attribute'])) {
                 $attributeHashes = [];
-                foreach ($data['Event']['Attribute'] as $attribute) {
-                    if (!empty($attribute['deleted'])) {
-                        $this->Attribute->captureAttribute($attribute, $this->id, $user, 0, null, $parentEvent);
-                    } else {
-                        $attributeHash = sha1($attribute['value'] . '|' . $attribute['type'] . '|' . $attribute['category'], true);
-                        if (!isset($attributeHashes[$attributeHash])) { // do not save duplicate values
-                            $attributeHashes[$attributeHash] = true;
+                foreach ($this->Attribute->primedChunks($data['Event']['Attribute']) as $attributes) {
+                    foreach ($attributes as $attribute) {
+                        if (!empty($attribute['deleted'])) {
                             $this->Attribute->captureAttribute($attribute, $this->id, $user, 0, null, $parentEvent);
+                        } else {
+                            $attributeHash = sha1($attribute['value'] . '|' . $attribute['type'] . '|' . $attribute['category'], true);
+                            if (!isset($attributeHashes[$attributeHash])) { // do not save duplicate values
+                                $attributeHashes[$attributeHash] = true;
+                                $this->Attribute->captureAttribute($attribute, $this->id, $user, 0, null, $parentEvent);
+                            }
                         }
                     }
                 }
@@ -5063,13 +8653,20 @@ class Event extends AppModel
 
             if (!empty($data['Event']['Object'])) {
                 $referencesToCapture = [];
-                foreach ($data['Event']['Object'] as $object) {
-                    $result = $this->Object->captureObject($object, $this->id, $user, false, $breakOnDuplicate, $parentEvent);
-                    if (isset($object['ObjectReference'])) {
-                        foreach ($object['ObjectReference'] as $objectRef) {
-                            $objectRef['source_uuid'] = $object['uuid'];
-                            $referencesToCapture[] = $objectRef;
+                foreach (array_chunk($data['Event']['Object'], MispAttribute::PRIME_CHUNK) as $objects) {
+                    $primed = $this->Attribute->primeValues($this->Object->objectAttributes($objects));
+                    try {
+                        foreach ($objects as $object) {
+                            $result = $this->Object->captureObject($object, $this->id, $user, false, $breakOnDuplicate, $parentEvent);
+                            if (isset($object['ObjectReference'])) {
+                                foreach ($object['ObjectReference'] as $objectRef) {
+                                    $objectRef['source_uuid'] = $object['uuid'];
+                                    $referencesToCapture[] = $objectRef;
+                                }
+                            }
                         }
+                    } finally {
+                        $this->Attribute->releaseValues($primed);
                     }
                 }
                 foreach ($referencesToCapture as $referenceToCapture) {
@@ -5108,7 +8705,7 @@ class Event extends AppModel
             if ($fromXml) {
                 $created_id = $this->id;
             }
-            $workflowResult = $this->afterAddWorkflow($this->id, $fromPull);
+            $workflowResult = $this->afterAddWorkflow($this->id, $fromPull, $server, $feed);
             if (is_array($workflowResult)) {
                 return implode(', ', $workflowResult);
             }
@@ -5231,11 +8828,14 @@ class Event extends AppModel
     /**
      * @param int $eventId
      * @param bool $fromPull
+     * @param array $server Server the event was pulled from, if any
+     * @param array|null $feed Feed the event was fetched from, if any
      * @return true|array
      */
-    private function afterAddWorkflow($eventId, $fromPull)
+    private function afterAddWorkflow($eventId, $fromPull, array $server, $feed)
     {
-        $triggerId = $fromPull ? 'event-after-save-new-from-pull' : 'event-after-save-new';
+        $fromRemote = $fromPull || !empty($feed['Feed']['id']);
+        $triggerId = $fromRemote ? 'event-after-save-new-from-pull' : 'event-after-save-new';
         if (!$this->isTriggerCallable($triggerId)) {
             return true;
         }
@@ -5247,6 +8847,22 @@ class Event extends AppModel
             'eventid' => $eventId,
             'includeAttachments' => 1
         ])[0];
+        if (!empty($server['Server']['id'])) {
+            $fullSavedEvent['_server'] = [
+                'id' => $server['Server']['id'],
+                'name' => $server['Server']['name'],
+                'url' => $server['Server']['url'],
+                'internal' => $server['Server']['internal'],
+                'remote_org_id' => $server['Server']['remote_org_id'],
+            ];
+        }
+        if (!empty($feed['Feed']['id'])) {
+            $fullSavedEvent['_feed'] = [
+                'id' => $feed['Feed']['id'],
+                'name' => $feed['Feed']['name'] ?? null,
+                'provider' => $feed['Feed']['provider'] ?? null,
+            ];
+        }
         $workflowErrors = [];
         $logging = [
             'model' => 'Event',
@@ -5260,6 +8876,19 @@ class Event extends AppModel
         return true;
     }
 
+    /**
+     * @param array $event Stored event row, without the model alias
+     * @param int|string $id The event id or uuid a caller asked _edit() to change
+     * @return bool
+     */
+    private function __isSameEvent(array $event, $id)
+    {
+        if (is_string($id) && Validation::uuid($id)) {
+            return strtolower($id) === strtolower($event['uuid']);
+        }
+        return (is_int($id) || (is_string($id) && ctype_digit($id))) && (int)$id === (int)$event['id'];
+    }
+
     public function _edit(array &$data, array $user, $id = null, $jobId = null, $passAlong = null, $force = false, $fast_update = false)
     {
         $data = $this->cleanupEventArrayFromXML($data);
@@ -5267,13 +8896,15 @@ class Event extends AppModel
         unset($this->Attribute->validate['value']['unique']); // otherwise gives bugs because event_id is not set
         // reposition to get the event.id with given uuid
         if (isset($data['Event']['uuid'])) {
+            if (!is_string($data['Event']['uuid'])) {
+                return array('error' => 'Event could not be saved: The event UUID must be a string.');
+            }
             $conditions = ['Event.uuid' => $data['Event']['uuid']];
         } elseif ($id) {
             $conditions = ['Event.id' => $id];
         } else {
             throw new InvalidArgumentException("No event UUID or ID provided.");
         }
-        $existingEvent = $this->find('first', ['conditions' => $conditions, 'recursive' => -1]);
         if ($passAlong) {
             $this->Server = ClassRegistry::init('Server');
             $server = $this->Server->find('first', array(
@@ -5293,14 +8924,44 @@ class Event extends AppModel
         } else {
             $server['Server']['internal'] = false;
         }
+        // Only internal sync compares local tags (see areLocalTagsDifferent below),
+        // so only then do we load the existing event's tags. For every other
+        // connection this stays a cheap recursive=-1 lookup rather than eagerly
+        // hydrating the full Tag model for the event on each pulled event (#10881).
+        $existingEventFindOptions = ['conditions' => $conditions, 'recursive' => -1];
+        if (!empty($server['Server']['internal'])) {
+            $existingEventFindOptions['contain'] = [
+                'EventTag' => [
+                    'fields' => ['EventTag.event_id', 'EventTag.tag_id', 'EventTag.local', 'EventTag.relationship_type'],
+                    'Tag' => ['fields' => ['Tag.id', 'Tag.name']],
+                ],
+            ];
+        }
+        $existingEvent = $this->find('first', $existingEventFindOptions);
         // If the event exists...
         if (!empty($existingEvent)) {
+            // The data's uuid picks the row; a caller that also names the event must name the same one.
+            if ($id && isset($data['Event']['uuid']) && !$this->__isSameEvent($existingEvent['Event'], $id)) {
+                return array('error' => 'Event could not be saved: The UUID in the data belongs to another event than the one being edited.');
+            }
             $data['Event']['id'] = $existingEvent['Event']['id'];
             $id = $existingEvent['Event']['id'];
             // Conditions affecting all:
             // user.org == event.org
             // edit timestamp newer than existing event timestamp
-            if ($force || !isset($data['Event']['timestamp']) || $data['Event']['timestamp'] > $existingEvent['Event']['timestamp']) {
+            if (
+                $force ||
+                !isset($data['Event']['timestamp']) ||
+                $data['Event']['timestamp'] > $existingEvent['Event']['timestamp'] ||
+                (
+                    $data['Event']['timestamp'] == $existingEvent['Event']['timestamp'] &&
+                    !empty($server['Server']['internal']) &&
+                    $this->areLocalTagsDifferent(
+                        $existingEvent['EventTag'] ?? [],
+                        $data['Event']['Tag'] ?? []
+                    )
+                )
+            ) {
                 if (!isset($data['Event']['timestamp'])) {
                     $data['Event']['timestamp'] = time();
                 }
@@ -5318,6 +8979,20 @@ class Event extends AppModel
                         if ($data['Event']['sharing_group_id'] === false) {
                             return array('error' => 'Event could not be saved: User not authorised to create the associated sharing group.');
                         }
+                    }
+                } elseif (!isset($data['Event']['distribution']) && !empty($data['Event']['sharing_group_id'])) {
+                    // A sharing group submitted with no distribution at all still reaches
+                    // the save: the recoverFields loop below restores distribution from the
+                    // stored event, so an event already at distribution 4 keeps that value
+                    // and this id is persisted. Authorise it rather than leaving the gate
+                    // keyed on a field the caller can simply omit.
+                    // Deliberately narrow. A payload that *states* a non-4 distribution is
+                    // left alone: beforeValidate() zeroes the id for it, so there is no hole
+                    // to close, and rejecting it instead would turn a silent normalisation
+                    // into a failed pull for any peer that sends a stale id alongside a
+                    // non-sharing-group distribution.
+                    if (!$this->SharingGroup->checkIfAuthorised($user, $data['Event']['sharing_group_id'])) {
+                        return array('error' => 'Event could not be saved: Invalid sharing group or you don\'t have access to that sharing group.');
                     }
                 }
                 // If the above is true, we have two more options:
@@ -5353,7 +9028,7 @@ class Event extends AppModel
             return array('error' => 'Event could not be saved: Could not find the local event.');
         }
         if (
-            (Configure::read('MISP.block_publishing_for_same_creator', false) && !$user['Role']['perm_sync'] && $user['id'] == $existingEvent['Event']['user_id']) ||
+            (Configure::read('MISP.block_publishing_for_same_creator') && !$user['Role']['perm_sync'] && $user['id'] == $existingEvent['Event']['user_id']) ||
             (!empty($data['Event']['published']) && !$user['Role']['perm_publish'])
         ) {
             $data['Event']['published'] = 0;
@@ -5517,6 +9192,66 @@ class Event extends AppModel
         return $this->validationErrors;
     }
 
+    public function areLocalTagsDifferent(array $localEventsTags, array $eventTags): bool
+    {
+        $normalizeFn = function (array $tags): array {
+            $result = [];
+
+            foreach ($tags as $tag) {
+                $name = $tag['Tag']['name'] ?? ($tag['name'] ?? null);
+
+                if ($name === null) {
+                    continue;
+                }
+
+                $local = (bool) ($tag['local'] ?? false);
+                $relationship = $tag['relationship_type'] ?? '';
+
+                // build a comparable signature
+                $result[] = $name . '|' . (int)$local . '|' . $relationship;
+            }
+
+            $result = array_values(array_unique($result));
+            sort($result);
+
+            return $result;
+        };
+
+        $localTagsFromExistingEvent = $normalizeFn($localEventsTags ?? []);
+        $localTagsFromEvent = $normalizeFn($eventTags ?? []);
+
+        return $localTagsFromExistingEvent !== $localTagsFromEvent;
+    }
+
+    public function getTagsFingerprint($tags=[]) {
+        $normalizeFn = function (array $tags): array {
+            $result = [];
+
+            foreach ($tags as $tag) {
+                $name = $tag['Tag']['name'] ?? ($tag['name'] ?? null);
+
+                if ($name === null) {
+                    continue;
+                }
+
+                $local = (bool) ($tag['local'] ?? false);
+                $relationship = $tag['relationship_type'] ?? '';
+
+                // build a comparable signature
+                $result[] = $name . '|' . (int)$local . '|' . $relationship;
+            }
+
+            $result = array_values(array_unique($result));
+            sort($result);
+
+            return $result;
+        };
+
+        $normalized = $normalizeFn($tags);
+        $tagsFingerprint = sha1(implode($normalized));
+        return $tagsFingerprint;
+    }
+
     // format has to be:
     // array('Event' => array(), 'Attribute' => array('ShadowAttribute' => array()), 'EventTag' => array(), 'ShadowAttribute' => array());
     public function savePreparedEvent($event)
@@ -5626,6 +9361,38 @@ class Event extends AppModel
         $this->Attribute->AttributeTag->create();
         $this->Attribute->AttributeTag->save($attribute_tag);
         return true;
+    }
+
+    /**
+     * The local event that data pulled from $server is for, if that server may hold it: we would push
+     * it there, it is shared with this community (which includes synchronising servers), or the
+     * server's organisation created it (a pull downgrades distribution, so the push check misses those).
+     *
+     * @param string $eventUuid
+     * @param array $server With RemoteOrg
+     * @param array $user
+     * @return array|false
+     */
+    public function syncedWithServer($eventUuid, array $server, array $user)
+    {
+        $event = $this->find('first', [
+            'recursive' => -1,
+            'conditions' => ['Event.uuid' => $eventUuid],
+            'fields' => ['Event.id', 'Event.uuid', 'Event.org_id', 'Event.orgc_id', 'Event.distribution', 'Event.sharing_group_id'],
+        ]);
+        if (empty($event)) {
+            return false;
+        }
+        if ($event['Event']['orgc_id'] == $server['Server']['remote_org_id'] || $event['Event']['distribution'] == 1) {
+            return $event;
+        }
+        if ($event['Event']['distribution'] == 4) {
+            $event['SharingGroup'] = $this->SharingGroup->fetchSG($event['Event']['sharing_group_id'], $user);
+            if (empty($event['SharingGroup'])) {
+                return false;
+            }
+        }
+        return $this->checkDistributionForPush($event, $server) ? $event : false;
     }
 
     // pass an event or an attribute together with the server id.
@@ -5835,7 +9602,7 @@ class Event extends AppModel
                     }
                 }
                 if (isset($this->data['ShadowAttribute'])) {
-                    $this->Server->syncProposals(null, $server, null, $id, $this);
+                    $this->Server->syncProposals(null, $server, $id, $this);
                 }
                 if (!$thisUploaded) {
                     $uploaded = !$uploaded ? $uploaded : $thisUploaded;
@@ -5888,14 +9655,6 @@ class Event extends AppModel
     public function publishRouter($id, $passAlong = null, $user)
     {
         if (Configure::read('MISP.background_jobs')) {
-            //Tentatively set the publish flag to 1
-            $event = $this->find('first', array(
-                'conditions' => array('Event.id' => $id),
-                'recursive' => -1
-            ));
-            $event['Event']['published'] = 1;
-            $event['Event']['publish_timestamp'] = time();
-            $this->save($event);
             /** @var Job $job */
             $job = ClassRegistry::init('Job');
             $jobId = $job->createJob($user, Job::WORKER_PRIO, 'publish_event', "Event ID: $id", 'Publishing.');
@@ -6011,6 +9770,14 @@ class Event extends AppModel
                 return $errorMessage;
             }
         }
+        //Tentatively set the publish flag to 1
+        $event_to_publish = $this->find('first', array(
+            'conditions' => array('Event.id' => $id),
+            'recursive' => -1
+        ));
+        $event_to_publish['Event']['published'] = 1;
+        $event_to_publish['Event']['publish_timestamp'] = time();
+        $this->save($event_to_publish);
         if ($jobId) {
             $this->Behaviors->unload('SysLogLogable.SysLogLogable');
         } else {
@@ -6071,28 +9838,6 @@ class Event extends AppModel
         } else {
             return $this->sendContactEmail($id, $message, $creator_only, $user);
         }
-    }
-
-    public function reportValidationIssuesEvents()
-    {
-        $this->Behaviors->detach('Regexp');
-        // get all events..
-        $events = $this->find('all', array('recursive' => -1));
-        // for all events..
-        $result = array();
-        $k = 0;
-        $i = 0;
-        foreach ($events as $k => $event) {
-            $this->set($event);
-            if (!$this->validates()) {
-                $errors = $this->validationErrors;
-                $result[$i]['id'] = $event['Event']['id'];
-                $result[$i]['error'] = $errors;
-                $result[$i]['details'] = $event;
-                $i++;
-            }
-        }
-        return array($result, $k);
     }
 
     // check two version strings. If version 1 is older than 2, return -1, if they are the same return 0, if version 2 is older return 1
@@ -6211,7 +9956,6 @@ class Event extends AppModel
     /**
      * @param array $attribute
      * @param array $correlatedAttributes
-     * @param array $correlatedShadowAttributes
      * @param array $filterType
      * @param array $sightingsData
      * @return array|null
@@ -6219,7 +9963,6 @@ class Event extends AppModel
     private function __prepareAttributeForView(
         $attribute,
         $correlatedAttributes,
-        $correlatedShadowAttributes,
         $filterType = false,
         $sightingsData
     ) {
@@ -6341,7 +10084,7 @@ class Event extends AppModel
         if (!empty($attribute['ShadowAttribute'])) {
             $temp = array();
             foreach ($attribute['ShadowAttribute'] as $proposal) {
-                $result = $this->__prepareProposalForView($proposal, $correlatedShadowAttributes, $filterType);
+                $result = $this->__prepareProposalForView($proposal, $filterType);
                 if ($result) {
                     $temp[] = $result;
                 }
@@ -6353,11 +10096,10 @@ class Event extends AppModel
 
     /**
      * @param array $proposal
-     * @param array $correlatedShadowAttributes
      * @param array $filterType
      * @return array|null
      */
-    private function __prepareProposalForView($proposal, $correlatedShadowAttributes, $filterType = false)
+    private function __prepareProposalForView($proposal, $filterType = false)
     {
         if ($proposal['proposal_to_delete']) {
             $proposal['objectType'] = 'proposal_delete';
@@ -6369,25 +10111,12 @@ class Event extends AppModel
         if ($filterType) {
             $include = $filterType['proposal'] != 2;
 
-            /* correlation */
-            if ($filterType['correlation'] == 0) { // `both`
-                // pass, do not consider as `both` is selected
-            } else if (isset($correlatedShadowAttributes[$proposal['id']])) { // `include only`
-                $include = $include && ($filterType['correlation'] == 1);
-            } else { // `exclude`
+            /* correlation: proposals do not correlate */
+            if ($filterType['correlation'] != 0) {
                 $include = $include && ($filterType['correlation'] == 2);
             }
-
-            if ($filterType['correlationId'] && $include) {
+            if ($filterType['correlationId']) {
                 $include = false;
-                if (isset($correlatedShadowAttributes[$proposal['id']])) {
-                    foreach ($correlatedShadowAttributes[$proposal['id']] as $correlation) {
-                        if (in_array($correlation['id'], $filterType['correlationId'])) {
-                            $include = true;
-                            break;
-                        }
-                    }
-                }
             }
 
             /* feed */
@@ -6437,7 +10166,6 @@ class Event extends AppModel
     private function __prepareObjectForView(
         $object,
         $correlatedAttributes,
-        $correlatedShadowAttributes,
         $filterType,
         $sightingsData
     ) {
@@ -6457,7 +10185,6 @@ class Event extends AppModel
                 $result = $this->__prepareAttributeForView(
                     $attribute,
                     $correlatedAttributes,
-                    $correlatedShadowAttributes,
                     false,
                     $sightingsData
                 );
@@ -6479,7 +10206,7 @@ class Event extends AppModel
             || $filterType['warninglistId'] !== null
             || $filterType['correlationId'] !== null
         ) {
-            $include = $this->__checkObjectByFilter($object, $filterType, $correlatedAttributes, $correlatedShadowAttributes, $sightingsData);
+            $include = $this->__checkObjectByFilter($object, $filterType, $correlatedAttributes, $sightingsData);
             if (!$include) {
                 return null;
             }
@@ -6492,11 +10219,10 @@ class Event extends AppModel
      * @param array $object
      * @param array $filterType
      * @param array $correlatedAttributes
-     * @param array $correlatedShadowAttributes
      * @param array $sightingsData
      * @return bool
      */
-    private function __checkObjectByFilter($object, $filterType, $correlatedAttributes, $correlatedShadowAttributes, $sightingsData)
+    private function __checkObjectByFilter($object, $filterType, $correlatedAttributes, $sightingsData)
     {
         if (empty($object['Attribute'])) { // reject empty object
             return false;
@@ -6576,18 +10302,6 @@ class Event extends AppModel
                         }
                     }
                 }
-                if (!empty($attribute['ShadowAttribute'])) {
-                    foreach ($attribute['ShadowAttribute'] as $shadowAttribute) {
-                        if (isset($correlatedShadowAttributes[$shadowAttribute['id']])) {
-                            foreach ($correlatedShadowAttributes[$shadowAttribute['id']] as $correlation) {
-                                if (in_array($correlation['id'], $filterType['correlationId'])) {
-                                    $flagKeep = true;
-                                    break 2;
-                                }
-                            }
-                        }
-                    }
-                }
             }
             if (!$flagKeep) {
                 return false;
@@ -6604,14 +10318,6 @@ class Event extends AppModel
                     $flagKeep = ($filterType['correlation'] == 1); // keep if correlations are included
                 } else {
                     $flagKeep = ($filterType['correlation'] == 2); // keep if correlations are excluded
-                }
-                if (!$flagKeep && !empty($attribute['ShadowAttribute'])) {
-                    foreach ($attribute['ShadowAttribute'] as $shadowAttribute) {
-                        if (isset($correlatedShadowAttributes[$shadowAttribute['id']])) {
-                            $flagKeep = ($filterType['correlation'] == 1); // keep if correlations are included
-                            break;
-                        }
-                    }
                 }
                 if ($flagKeep) {
                     break;
@@ -6771,7 +10477,6 @@ class Event extends AppModel
         }
 
         $correlatedAttributes = isset($event['RelatedAttribute']) ? $event['RelatedAttribute'] : [];
-        $correlatedShadowAttributes = isset($event['RelatedShadowAttribute']) ? $event['RelatedShadowAttribute'] : [];
         $objects = array();
 
         if (isset($event['Attribute'])) {
@@ -6779,7 +10484,6 @@ class Event extends AppModel
                 $result = $this->__prepareAttributeForView(
                     $attribute,
                     $correlatedAttributes,
-                    $correlatedShadowAttributes,
                     $filterType,
                     $sightingsData
                 );
@@ -6794,7 +10498,6 @@ class Event extends AppModel
             foreach ($event['ShadowAttribute'] as $proposal) {
                 $result = $this->__prepareProposalForView(
                     $proposal,
-                    $correlatedShadowAttributes,
                     $filterType
                 );
                 if ($result) {
@@ -6809,7 +10512,6 @@ class Event extends AppModel
                 $result = $this->__prepareObjectForView(
                     $object,
                     $correlatedAttributes,
-                    $correlatedShadowAttributes,
                     $filterType,
                     $sightingsData
                 );
@@ -6834,6 +10536,24 @@ class Event extends AppModel
                             'object_type' => $objectType,
                             'relationship_type' => $reference['relationship_type']
                         );
+                    }
+                }
+            }
+        }
+        // The pagination tool jumps to the page holding the focused element by matching
+        // top-level uuids only. An attribute inside an object is not a top-level entry, so
+        // translate the focus to its containing object's uuid to land on the right page.
+        // The client-side scroll still targets the original attribute uuid.
+        if (!empty($passedArgs['focus'])) {
+            $focus = $passedArgs['focus'];
+            foreach ($objects as $object) {
+                if ($object['objectType'] !== 'object' || empty($object['Attribute'])) {
+                    continue;
+                }
+                foreach ($object['Attribute'] as $objectAttribute) {
+                    if (!empty($objectAttribute['uuid']) && $objectAttribute['uuid'] === $focus) {
+                        $passedArgs['focus'] = $object['uuid'];
+                        break 2;
                     }
                 }
             }
@@ -6906,6 +10626,19 @@ class Event extends AppModel
         $rules = json_decode($rules, true);
         $operators = array('OR', 'NOT');
         foreach ($operators as $op) {
+            // Organisations may be saved by UUID, as the per-event push check accepts.
+            if (!empty($rules['orgs'][$op])) {
+                $uuids = array_values(array_filter($rules['orgs'][$op], [Validation::class, 'uuid']));
+                if (!empty($uuids)) {
+                    $rules['orgs'][$op] = array_merge(
+                        array_values(array_diff($rules['orgs'][$op], $uuids)),
+                        $this->Orgc->find('column', ['fields' => ['id'], 'conditions' => ['uuid' => $uuids]])
+                    );
+                    if ($op === 'OR' && empty($rules['orgs'][$op])) {
+                        $rules['orgs'][$op] = [-1];
+                    }
+                }
+            }
             if (!empty($rules['tags'][$op])) {
                 $event_ids = $this->EventTag->find('list', array(
                     'recursive' => -1,
@@ -6993,6 +10726,11 @@ class Event extends AppModel
                 if (isset($r['tags']) && !is_array($r['tags'])) {
                     $r['tags'] = array($r['tags']);
                 }
+                // Tags the module asks to strip from the attributes already in the
+                // event that carry the same type/value as this result row.
+                if (isset($r['remove_tags']) && !is_array($r['remove_tags'])) {
+                    $r['remove_tags'] = array($r['remove_tags']);
+                }
                 foreach ($r['values'] as &$value) {
                     if (!is_array($r['values']) || !isset($r['values'][0])) {
                         $r['values'] = array($r['values']);
@@ -7038,7 +10776,8 @@ class Event extends AppModel
                             'comment' => isset($r['comment']) ? $r['comment'] : false,
                             'to_ids' => isset($r['to_ids']) ? $r['to_ids'] : false,
                             'value' => $value,
-                            'tags' => isset($r['tags']) ? $r['tags'] : false
+                            'tags' => isset($r['tags']) ? $r['tags'] : false,
+                            'remove_tags' => isset($r['remove_tags']) ? $r['remove_tags'] : false
                     );
                     if (isset($r['categories'])) {
                         $temp['categories'] = $r['categories'];
@@ -7091,6 +10830,8 @@ class Event extends AppModel
                 }
                 $objects[] = $tmp_object;
             }
+            // Read in template order
+            $this->Object->sortAttributesByTemplate($objects);
             $event['Object'] = $objects;
         }
         if (!empty($result['results']['EventReport'])) {
@@ -7135,6 +10876,28 @@ class Event extends AppModel
         $attribute['value'] = $this->Attribute->runRegexp($attribute['type'], $attribute['value']);
         $attribute['distribution'] = (isset($attribute['distribution']) ? (int)$attribute['distribution'] : $defaultDistribution);
         $attribute['sharing_group_id'] = (isset($attribute['sharing_group_id']) ? (int)$attribute['sharing_group_id'] : 0);
+
+        // Fix: Intercept and map attribute_tag from CSV/Module ingestion streams
+        if (!empty($attribute['attribute_tag'])) {
+            $rawTags = array();
+            if (is_string($attribute['attribute_tag'])) {
+                $rawTags = explode(',', $attribute['attribute_tag']);
+            } elseif (is_array($attribute['attribute_tag'])) {
+                $rawTags = $attribute['attribute_tag'];
+            }
+
+            $seenTags = array(); //sanitize duplicate tags in the same attribute
+            foreach ($rawTags as $tag) {
+                if (is_string($tag)) {
+                    $tag = trim($tag);
+                    if (!empty($tag) && !isset($seenTags[$tag])) {
+                        $seenTags[$tag] = true;
+                        $attribute['Tag'][] = array('name' => $tag);
+                    }
+                }
+            }
+        }
+
         return $attribute;
     }
 
@@ -7151,12 +10914,9 @@ class Event extends AppModel
             throw new InvalidArgumentException('Invalid module.');
         }
         $this->Module = ClassRegistry::init('Module');
-        $module = $this->Module->getEnabledModule($module, 'Export');
+        $module = $this->Module->getEnabledModule($module, 'Export', $user);
         if (!is_array($module)) {
             throw new NotFoundException('Invalid module.');
-        }
-        if (!$this->Module->canUse($user, 'Enrichment', ['name' => $module])) {
-            throw new MethodNotAllowedException('That export module is restricted.');
         }
         // Export module can specify additional options for event fetch
         if (isset($module['meta']['fetch_options'])) {
@@ -7167,10 +10927,9 @@ class Event extends AppModel
             throw new NotFoundException('Invalid event.');
         }
         $modulePayload = array('module' => $module['name']);
-        if (isset($module['meta']['config'])) {
-            foreach ($module['meta']['config'] as $conf) {
-                $modulePayload['config'][$conf] = Configure::read('Plugin.Export_' . $module['name'] . '_' . $conf);
-            }
+        $config = $this->Module->getModuleConfig($module, 'Export', $user);
+        if (!empty($config)) {
+            $modulePayload['config'] = $config;
         }
         $standard_format = !empty($module['meta']['require_standard_format']);
         if ($standard_format) {
@@ -7344,7 +11103,11 @@ class Event extends AppModel
             }
             $existingEvent = $this->find('first', ['conditions' => ['Event.uuid' => $data['Event']['uuid']], 'recursive' => -1]);
             if (!empty($existingEvent)) {
-                if ($user['Role']['perm_modify_org'] && $existingEvent['Event']['orgc_id'] == $user['org_id']) {
+                if (
+                    $user['Role']['perm_modify_org'] &&
+                    $existingEvent['Event']['orgc_id'] == $user['org_id'] &&
+                    !$this->isProtectedFromSyncUser($user, $existingEvent)
+                ) {
                     $eventid = $existingEvent['Event']['id'];
                     $result = $this->_edit($data, $user, $eventid, null, null, true);
                     if ($result === true) {
@@ -7362,7 +11125,7 @@ class Event extends AppModel
                     $this->add_original_file($decoded['original'], $originalFile, $created_id, $stixVersion);
                 }
                 if ($publish && $user['Role']['perm_publish']) {
-                    if (!Configure::read('MISP.block_publishing_for_same_creator', false) || $user['Role']['perm_sync']) {
+                    if (!Configure::read('MISP.block_publishing_for_same_creator') || $user['Role']['perm_sync']) {
                         $this->publish($created_id);
                     }
                 }
@@ -7403,46 +11166,39 @@ class Event extends AppModel
         $scriptDir = APP . 'files' . DS . 'scripts';
         if ($stixVersion === '2' || $stixVersion === '2.0' || $stixVersion === '2.1') {
             $scriptFile = $scriptDir . DS . 'stix2' . DS . 'stix2misp.py';
-            $outputPath = $file . '.out';
-            $shellCommand = [
-                ProcessTool::pythonBin(),
-                $scriptFile,
-                '-i', $file,
-                '--distribution', $distribution,
-                '--org-uuid', $orgUuid
-            ];
-            if ($distribution == 4) {
-                array_push($shellCommand, '--sharing-group-id', $sharingGroupId);
-            }
-            if ($forceContextualData) {
-                $shellCommand[] = '--force-contextual-data';
-            }
-            if ($galaxiesAsTags) {
-                $shellCommand[] = '--galaxies-as-tags';
-            } else {
-                array_push($shellCommand, '--cluster-distribution', $clusterDistribution);
-                if ($clusterDistribution == 4) {
-                    array_push($shellCommand, '--cluster-sharing-group-id', $clusterSharingGroupId);
-                }
-            }
-            if ($debug) {
-                $shellCommand[] = '--debug';
-            }
             $stixVersion = "STIX 2.1";
         } else if ($stixVersion === '1' || $stixVersion === '1.1' || $stixVersion === '1.2') {
             $scriptFile = $scriptDir . DS . 'stix2misp.py';
-            $outputPath = $file . '.json';
-            $shellCommand = [
-                ProcessTool::pythonBin(),
-                $scriptFile,
-                $file,
-                Configure::read('MISP.default_event_distribution'),
-                Configure::read('MISP.default_attribute_distribution'),
-                $this->__getTagNamesFromSynonyms($scriptDir)
-            ];
             $stixVersion = "STIX 1.1";
         } else {
             throw new InvalidArgumentException('Invalid STIX version');
+        }
+        // Both importers are misp-stix wrappers taking the same arguments and
+        // writing the converted event next to their input
+        $outputPath = $file . '.out';
+        $shellCommand = [
+            ProcessTool::pythonBin(),
+            $scriptFile,
+            '-i', $file,
+            '--distribution', $distribution,
+            '--org-uuid', $orgUuid
+        ];
+        if ($distribution == 4) {
+            array_push($shellCommand, '--sharing-group-id', $sharingGroupId);
+        }
+        if ($forceContextualData) {
+            $shellCommand[] = '--force-contextual-data';
+        }
+        if ($galaxiesAsTags) {
+            $shellCommand[] = '--galaxies-as-tags';
+        } else {
+            array_push($shellCommand, '--cluster-distribution', $clusterDistribution);
+            if ($clusterDistribution == 4) {
+                array_push($shellCommand, '--cluster-sharing-group-id', $clusterSharingGroupId);
+            }
+        }
+        if ($debug) {
+            $shellCommand[] = '--debug';
         }
 
         try {
@@ -7481,55 +11237,8 @@ class Event extends AppModel
         }
     }
 
-    /**
-     * @param string $scriptDir
-     * @return string
-     * @throws Exception
-     */
-    private function __getTagNamesFromSynonyms($scriptDir)
-    {
-        $synonymsToTagNames = $scriptDir . DS . 'tmp' . DS . 'synonymsToTagNames.json';
-        if (!file_exists($synonymsToTagNames) || (time() - filemtime($synonymsToTagNames)) > 600) {
-            if (!isset($this->GalaxyCluster)) {
-                $this->GalaxyCluster = ClassRegistry::init('GalaxyCluster');
-            }
-            $clusters = $this->GalaxyCluster->find('all', array(
-                'recursive' => -1,
-                'fields' => array(
-                    'GalaxyCluster.value',
-                    'MAX(GalaxyCluster.version)',
-                    'GalaxyCluster.tag_name',
-                    'GalaxyCluster.id'
-                ),
-                'group' => array('GalaxyCluster.tag_name')
-            ));
-            $synonyms = $this->GalaxyCluster->GalaxyElement->find('all', array(
-                'recursive' => -1,
-                'fields' => array('galaxy_cluster_id', 'value'),
-                'conditions' => array('key' => 'synonyms')
-            ));
-            $idToSynonyms = array();
-            foreach ($synonyms as $synonym) {
-                $idToSynonyms[$synonym['GalaxyElement']['galaxy_cluster_id']][] = $synonym['GalaxyElement']['value'];
-            }
-            $mapping = array();
-            foreach ($clusters as $cluster) {
-                $mapping[$cluster['GalaxyCluster']['value']][] = $cluster['GalaxyCluster']['tag_name'];
-                if (!empty($idToSynonyms[$cluster['GalaxyCluster']['id']])) {
-                    foreach ($idToSynonyms[$cluster['GalaxyCluster']['id']] as $synonym) {
-                        $mapping[$synonym][] = $cluster['GalaxyCluster']['tag_name'];
-                    }
-                }
-            }
-            FileAccessTool::writeToFile($synonymsToTagNames, JsonTool::encode($mapping));
-        }
-        return $synonymsToTagNames;
-    }
-
     public function enrichmentRouter($options)
     {
-        $result = $this->enrichment($options);
-        return __('#' . $result . ' attributes have been created during the enrichment process.');
         if (Configure::read('MISP.background_jobs')) {
 
             /** @var Job $job */
@@ -7558,12 +11267,17 @@ class Event extends AppModel
 
             return true;
         } else {
-            $result = $this->enrichment($options);
-            return __('#' . $result . ' attributes have been created during the enrichment process.');
+            $tagsRemoved = 0;
+            $result = $this->enrichment($options, $tagsRemoved);
+            $message = __('#' . $result . ' attributes have been created during the enrichment process.');
+            if ($tagsRemoved) {
+                $message .= ' ' . __n('%s tag removed.', '%s tags removed.', $tagsRemoved, $tagsRemoved);
+            }
+            return $message;
         }
     }
 
-    public function enrichment(array $params)
+    public function enrichment(array $params, &$tagsRemoved = 0)
     {
         $option_fields = array('user', 'event_id', 'modules');
         foreach ($option_fields as $option_field) {
@@ -7601,16 +11315,11 @@ class Event extends AppModel
             return true;
         }
         foreach ($enabledModules['modules'] as $k => $temp) {
-            if (isset($temp['meta']['config'])) {
-                $settings = array();
-                foreach ($temp['meta']['config'] as $conf) {
-                    $settings[$conf] = Configure::read('Plugin.Enrichment_' . $temp['name'] . '_' . $conf);
-                }
-                $enabledModules['modules'][$k]['config'] = $settings;
-            }
+            $enabledModules['modules'][$k]['config'] = $this->Module->getModuleConfig($temp, 'Enrichment', $params['user']);
         }
 
         $attributes_added = 0;
+        $tagsRemoved = 0;
         $initial_objects = array();
         $event_id = $event[0]['Event']['id'];
         foreach ($event[0]['Attribute'] as $attribute) {
@@ -7638,10 +11347,10 @@ class Event extends AppModel
                         $result = $this->Module->queryModuleServer($data, false, 'Enrichment', false, $triggerData);
                         if ($result === false) {
                             throw new MethodNotAllowedException(h($module['name']) . ' service not reachable.');
-                        } else if (!is_array($result)) {
-                            continue 2;
-                        } else if (!isset($result['results'])) {
-                            return 0;
+                        } else if (!is_array($result) || !isset($result['results'])) {
+                            // A module error (e.g. NXDOMAIN) only applies to
+                            // this lookup, not the remaining enrichment batch.
+                            continue;
                         }
                         //if (isset($result['error'])) $this->Session->setFlash($result['error']);
                         if (!empty($module['mispattributes']['format']) && $module['mispattributes']['format'] === 'misp_standard') {
@@ -7653,6 +11362,18 @@ class Event extends AppModel
                         } else {
                             $attributes = $this->handleModuleResult($result, $event_id);
                             foreach ($attributes as $a) {
+                                $a['type'] = empty($a['default_type']) ? $a['types'][0] : $a['default_type'];
+                                // The row may ask for tags to come off the attribute the
+                                // event already holds for this value. When it does hold
+                                // one, the row changes that attribute's tags instead of
+                                // creating anything.
+                                if (!empty($a['remove_tags'])) {
+                                    $removal = $this->applyModuleTagChanges($params['user'], $event_id, $a['type'], $a['value'], $a['remove_tags'], empty($a['tags']) ? array() : $a['tags']);
+                                    $tagsRemoved += $removal['removed'];
+                                    if ($removal['matched']) {
+                                        continue;
+                                    }
+                                }
                                 $this->Attribute->create();
                                 $a['distribution'] = $attribute['distribution'];
                                 $a['sharing_group_id'] = $attribute['sharing_group_id'];
@@ -7662,7 +11383,6 @@ class Event extends AppModel
                                 } else {
                                     $a['comment'] = $comment;
                                 }
-                                $a['type'] = empty($a['default_type']) ? $a['types'][0] : $a['default_type'];
                                 $result = $this->Attribute->save($a);
                                 if ($result) {
                                     $attributes_added++;
@@ -7771,6 +11491,10 @@ class Event extends AppModel
      */
     public function processFreeTextData(array $user, $attributes, $id, $default_comment = '', $proposals = false, $adhereToWarninglists = false, $jobId = false, $returnRawResults = false)
     {
+        // Callers authorise the event first and pass its id; a uuid here would be cast by MySQL.
+        if (!is_int($id) && !ctype_digit((string)$id)) {
+            throw new InvalidArgumentException('Invalid event id.');
+        }
         $event = $this->find('first', array(
             'conditions' => array('id' => $id),
             'recursive' => -1,
@@ -7789,6 +11513,8 @@ class Event extends AppModel
         }
         $saved = 0;
         $failed = 0;
+        $removedTags = 0;
+        $removedGlobalTag = false;
         $attributeSources = array('attributes', 'ontheflyattributes');
         $ontheflyattributes = array();
         $i = 0;
@@ -7830,17 +11556,43 @@ class Event extends AppModel
                     $types = array($attribute['type']);
                 }
                 foreach ($types as $type) {
+                    // A result row can carry tags to strip from the attribute it points
+                    // at (`remove_tags` in a module result). When that attribute is
+                    // already in the event the row only changes its tags - creating it
+                    // again would just fail as a duplicate.
+                    if ($objectType === 'Attribute' && !empty($attribute['remove_tags'])) {
+                        $removal = $this->applyModuleTagChanges($user, $event['Event']['id'], $type, $attribute['value'], $attribute['remove_tags'], isset($attribute['tags']) ? $attribute['tags'] : array());
+                        $removedTags += $removal['removed'];
+                        $removedGlobalTag = $removedGlobalTag || $removal['global'];
+                        if ($removal['matched']) {
+                            continue;
+                        }
+                    }
                     $model->create();
+                    // Freetext import only ever creates new attributes. A client-supplied id
+                    // (this data can be raw JSON via saveFreeText) would redirect save() onto
+                    // an arbitrary existing attribute - create() does not strip it and there is
+                    // no fieldList here, so the injected id targets the UPDATE WHERE clause.
+                    unset($attribute['id']);
                     $attribute['type'] = $type;
                     if (empty($attribute['comment'])) {
                         $attribute['comment'] = $default_comment;
                     }
                     $attribute['event_id'] = $id;
+                    // Client data: proposals are always for new attributes,
+                    // attributes stay out of objects and foreign groups.
                     if ($objectType === 'ShadowAttribute') {
                         $attribute['org_id'] = $user['org_id'];
                         $attribute['event_org_id'] = $event['Event']['orgc_id'];
                         $attribute['email'] = $user['email'];
                         $attribute['event_uuid'] = $event['Event']['uuid'];
+                        $attribute['old_id'] = 0;
+                        $attribute['proposal_to_delete'] = 0;
+                    } else {
+                        $attribute['object_id'] = 0;
+                        $attribute['object_relation'] = null;
+                        $attribute = $this->SharingGroup
+                            ->restrictElementToUsableGroup($user, $attribute);
                     }
                     // adhere to the warninglist
                     if ($adhereToWarninglists) {
@@ -7853,6 +11605,7 @@ class Event extends AppModel
                             }
                         }
                     }
+                    unset($attribute[$model->alias]);
                     $saved_attribute = $model->save($attribute, ['parentEvent' => $event]);
                     if ($saved_attribute) {
                         $results[] = $saved_attribute;
@@ -7883,7 +11636,7 @@ class Event extends AppModel
         }
         $emailResult = '';
         $messageScope = $objectType === 'ShadowAttribute' ? 'proposals' : 'attributes';
-        if ($saved > 0) {
+        if ($saved > 0 || $removedGlobalTag) {
             if ($objectType !== 'ShadowAttribute') {
                 $this->unpublishEvent($id);
             } else {
@@ -7903,6 +11656,9 @@ class Event extends AppModel
         } else {
             $message = $saved . ' ' . $messageScopeSaved . ' created' . $emailResult . '.';
         }
+        if ($removedTags > 0) {
+            $message .= ' ' . __n('%s tag removed.', '%s tags removed.', $removedTags, $removedTags);
+        }
         if ($jobId) {
             $eventLock->deleteBackgroundJobLock($event['Event']['id'], $jobId);
             $this->Job->saveStatus($jobId, true, __('Processing complete. %s', $message));
@@ -7911,6 +11667,131 @@ class Event extends AppModel
             return $results;
         }
         return $message;
+    }
+
+    /**
+     * Apply the tag changes a module result asks for to the attributes of an event
+     * that carry a type/value.
+     *
+     * This is how an enrichment module retracts a verdict: a result row carrying
+     * `remove_tags` names tags that should no longer sit on the attribute the row
+     * points at. Only tags that are actually attached are taken off, and the tag has
+     * to exist already - a removal never creates one. The row's own `tags` are
+     * attached to the same attribute, so that one row can swap one verdict for
+     * another on an attribute the event already holds.
+     *
+     * @param array $user
+     * @param int $eventId
+     * @param string $type Attribute type of the row
+     * @param string $value Attribute value of the row
+     * @param array|string $removeTags Tag names to detach, as a list or a comma separated string
+     * @param array|string $addTags Tag names to attach, in the same two spellings
+     * @return array ['matched' => bool, 'removed' => int, 'global' => bool] - whether the
+     *      event holds a matching attribute, how many tags came off, and whether any
+     *      global (that is, synchronised) tag was touched.
+     */
+    public function applyModuleTagChanges(array $user, $eventId, $type, $value, $removeTags, $addTags = array())
+    {
+        $result = array('matched' => false, 'removed' => 0, 'global' => false);
+        if (empty($user['Role']['perm_site_admin']) && empty($user['Role']['perm_tagger'])) {
+            return $result;
+        }
+        $removeTagNames = $this->__moduleResultTagNames($removeTags);
+        $addTagNames = $this->__moduleResultTagNames($addTags);
+        $removeTagIds = array();
+        foreach ($removeTagNames as $tagName) {
+            $tagId = $this->Attribute->AttributeTag->Tag->lookupTagIdFromName($tagName);
+            if ($tagId != -1) {
+                $removeTagIds[$tagName] = $tagId;
+            }
+        }
+        $attributes = $this->Attribute->find('all', array(
+            'recursive' => -1,
+            'fields' => array('Attribute.id'),
+            'conditions' => array(
+                'Attribute.event_id' => $eventId,
+                'Attribute.deleted' => 0,
+                'Attribute.type' => $type,
+                'Attribute.value' => $value,
+            ),
+        ));
+        if (empty($attributes)) {
+            return $result;
+        }
+        // The row describes an attribute the event already holds, whether or not any
+        // of the named tags turn out to be attached to it.
+        $result['matched'] = true;
+        $log = $this->loadLog();
+        foreach ($attributes as $attribute) {
+            $attributeId = $attribute['Attribute']['id'];
+            foreach ($removeTagIds as $tagName => $tagId) {
+                $attributeTag = $this->Attribute->AttributeTag->find('first', array(
+                    'recursive' => -1,
+                    'fields' => array('AttributeTag.id', 'AttributeTag.local'),
+                    'conditions' => array(
+                        'AttributeTag.attribute_id' => $attributeId,
+                        'AttributeTag.tag_id' => $tagId,
+                    ),
+                ));
+                if (empty($attributeTag)) {
+                    continue;
+                }
+                if (!$this->Attribute->AttributeTag->detachTagFromAttribute($attributeId, $eventId, $tagId, null)) {
+                    continue;
+                }
+                $result['removed']++;
+                if (empty($attributeTag['AttributeTag']['local'])) {
+                    $result['global'] = true;
+                    $this->Attribute->touch($attributeId);
+                }
+                $log->createLogEntry(
+                    $user,
+                    'tag',
+                    'Attribute',
+                    $attributeId,
+                    'Removed tag (' . $tagId . ') "' . $tagName . '" from attribute (' . $attributeId . ')',
+                    'Attribute (' . $attributeId . ') untagged of Tag (' . $tagId . ')'
+                );
+            }
+            foreach ($addTagNames as $tagName) {
+                $tagId = $this->Attribute->AttributeTag->Tag->captureTag(array('name' => $tagName), $user);
+                if ($tagId === false) {
+                    continue; // the user is not allowed to use that tag
+                }
+                $nothingToChange = false;
+                $this->Attribute->AttributeTag->attachTagToAttribute($attributeId, $eventId, $tagId, false, false, $nothingToChange);
+                if (!$nothingToChange) {
+                    $result['global'] = true;
+                    $this->Attribute->touch($attributeId);
+                }
+            }
+        }
+        return $result;
+    }
+
+    /**
+     * The tag names of a module result key, which a module may spell as a list and the
+     * resolution screen posts back as one comma separated string.
+     *
+     * @param array|string|false $tagNames
+     * @return array
+     */
+    private function __moduleResultTagNames($tagNames)
+    {
+        if (empty($tagNames)) {
+            return array();
+        }
+        if (!is_array($tagNames)) {
+            $tagNames = explode(',', (string)$tagNames);
+        }
+        $names = array();
+        foreach ($tagNames as $tagName) {
+            $tagName = trim($tagName);
+            if ($tagName !== '') {
+                $names[] = $tagName;
+            }
+        }
+        return $names;
     }
 
     /**
@@ -7924,7 +11805,11 @@ class Event extends AppModel
      * @return int|string
      * @throws JsonException
      */
-    public function processModuleResultsData(array $user, $resolved_data, $id, $default_comment = '', $jobId = false, $adhereToWarninglists = false, $event_level = false)
+    /**
+     * @param array|null $outcome Filled with `recovered` (sent uuid => the uuid
+     *   the event already holds) and `failed` (sent uuids not written)
+     */
+    public function processModuleResultsData(array $user, $resolved_data, $id, $default_comment = '', $jobId = false, $adhereToWarninglists = false, $event_level = false, &$outcome = null)
     {
         $event = $this->find('first', [
             'recursive' => -1,
@@ -7946,6 +11831,7 @@ class Event extends AppModel
         $items_count = 0;
         $failed = array();
         $recovered_uuids = array();
+        $objects_in_event = array();
         foreach (array('Attribute', 'Object', 'EventReport') as $feature) {
             if (isset($resolved_data[$feature])) {
                 $items_count += count($resolved_data[$feature]);
@@ -7966,6 +11852,16 @@ class Event extends AppModel
             $processedAttributes = 0;
             foreach ($resolved_data['Attribute'] as $attribute) {
                 $this->Attribute->create();
+                // Module-result import (raw JSON from handleModuleResults/importModule) only
+                // creates attributes; strip any client id so it cannot redirect save() onto an
+                // arbitrary attribute row (no fieldList here, create() does not strip it).
+                unset($attribute['id']);
+                if (!empty($attribute['object_id'])) {
+                    $attribute['object_id'] = $this->__moduleResultObjectId($id, $attribute['object_id'], $objects_in_event);
+                    if (!$attribute['object_id']) {
+                        $attribute['object_relation'] = null;
+                    }
+                }
                 if (empty($attribute['comment'])) {
                     $attribute['comment'] = $default_comment;
                 }
@@ -7975,10 +11871,12 @@ class Event extends AppModel
                 if ($attribute['distribution'] != 4) {
                     $attribute['sharing_group_id'] = 0;
                 }
+                $attribute = $this->SharingGroup->restrictElementToUsableGroup($user, $attribute);
                 if (!empty($attribute['data']) && !empty($attribute['encrypt'])) {
                     $attribute = $this->Attribute->onDemandEncrypt($attribute);
                 }
                 $attribute['event_id'] = $id;
+                unset($attribute[$this->Attribute->alias]);
                 if ($this->Attribute->save($attribute)) {
                     $saved_attributes++;
                     if (!empty($attribute['Tag'])) {
@@ -8024,7 +11922,14 @@ class Event extends AppModel
         }
 
         if (!empty($resolved_data['Object'])) {
-            $initial_object_id = isset($resolved_data['initialObject']) ? $resolved_data['initialObject']['Object']['id'] : "0";
+            $initial_object = array();
+            if (isset($resolved_data['initialObject']['Object']['id'])) {
+                $initial_object_id = $this->__moduleResultObjectId($id, $resolved_data['initialObject']['Object']['id'], $objects_in_event);
+                if ($initial_object_id) {
+                    $initial_object = $this->fetchInitialObject($id, $initial_object_id);
+                }
+            }
+            $initial_object_id = empty($initial_object) ? 0 : (int)$initial_object['Object']['id'];
             $total_objects = count($resolved_data['Object']);
             $processedObjects = 0;
             $references = array();
@@ -8037,8 +11942,8 @@ class Event extends AppModel
                     $object['comment'] = $default_comment;
                 }
                 $object['event_id'] = $id;
-                if (isset($object['id']) && $object['id'] == $initial_object_id) {
-                    $initial_object = $resolved_data['initialObject'];
+                $object = $this->SharingGroup->restrictElementToUsableGroup($user, $object);
+                if ($initial_object_id && isset($object['id']) && $object['id'] == $initial_object_id) {
                     $recovered_uuids[$object['uuid']] = $initial_object['Object']['uuid'];
                     if ($object['name'] != $initial_object['Object']['name']) {
                         throw new NotFoundException(__('Invalid object.'));
@@ -8077,7 +11982,7 @@ class Event extends AppModel
                     $saved_objects++;
                 } else {
                     if (!empty($object['Attribute'])) {
-                        $current_object_id = $this->__findCurrentObjectId($id, $object['Attribute']);
+                        $current_object_id = $this->__moduleResultObjectId($id, $this->__findCurrentObjectId($id, $object['Attribute']), $objects_in_event);
                         if ($current_object_id) {
                             $original_uuid = $this->Object->find('first', array(
                                 'conditions' => array('Object.id' => $current_object_id, 'Object.event_id' => $id,
@@ -8091,6 +11996,11 @@ class Event extends AppModel
                             $object_id = $current_object_id;
                         } else {
                             $this->Object->create();
+                            // New object only; strip any client id (the id is read above for
+                            // initialObject matching, never to target this save) so it cannot
+                            // redirect save() onto an arbitrary object row in another event.
+                            unset($object['id']);
+                            unset($object[$this->Object->alias]);
                             if ($this->Object->save($object)) {
                                 $object_id = $this->Object->id;
                                 foreach ($object['Attribute'] as $object_attribute) {
@@ -8111,6 +12021,10 @@ class Event extends AppModel
                         }
                     } else {
                         $this->Object->create();
+                        // New object only; strip any client id so it cannot redirect save()
+                        // onto an arbitrary object row (no fieldList here).
+                        unset($object['id']);
+                        unset($object[$this->Object->alias]);
                         if ($this->Object->save($object)) {
                             $object_id = $this->Object->id;
                             $saved_objects++;
@@ -8159,7 +12073,7 @@ class Event extends AppModel
                     }
                     [$referenced_id, $referenced_uuid, $referenced_type] = $this->Object->ObjectReference->getReferencedInfo(
                         $reference['referenced_uuid'],
-                        array('Event' => array('id' => $id)),
+                        $event,
                         false,
                         $user
                     );
@@ -8187,7 +12101,14 @@ class Event extends AppModel
             $total_reports = count($resolved_data['EventReport']);
             foreach ($resolved_data['EventReport'] as $i => $report) {
                 $this->EventReport->create();
+                // Module-result import only creates reports; strip any client id so a
+                // supplied existing report id cannot redirect save() onto another event's
+                // report row and reparent/overwrite it (no fieldList here, create() does
+                // not strip it) - matching the attribute and object loops above.
+                unset($report['id']);
                 $report['event_id'] = $id;
+                $report = $this->SharingGroup->restrictElementToUsableGroup($user, $report);
+                unset($report[$this->EventReport->alias]);
                 if ($this->EventReport->save($report)) {
                     $saved_reports++;
                 } else {
@@ -8201,6 +12122,7 @@ class Event extends AppModel
             }
         }
 
+        $outcome = ['recovered' => $recovered_uuids, 'failed' => $failed];
         if ($saved_attributes > 0 || $saved_objects > 0 || $saved_reports > 0) {
             $this->unpublishEvent($event);
         }
@@ -8269,6 +12191,28 @@ class Event extends AppModel
         return $message;
     }
 
+    /**
+     * Object ids in module results come from the client, a module or this
+     * event's attribute rows: only an undeleted object of the event is used.
+     *
+     * @return int The object id, or 0
+     */
+    private function __moduleResultObjectId($event_id, $object_id, array &$checked)
+    {
+        $object_id = filter_var($object_id, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if ($object_id === false) {
+            return 0;
+        }
+        if (!isset($checked[$object_id])) {
+            $checked[$object_id] = $this->Object->hasAny([
+                'Object.id' => $object_id,
+                'Object.event_id' => $event_id,
+                'Object.deleted' => 0,
+            ]);
+        }
+        return $checked[$object_id] ? $object_id : 0;
+    }
+
     private function __apply_inflector($count, $scope)
     {
         return ($count == 1 ? Inflector::singularize($scope) : Inflector::pluralize($scope));
@@ -8280,7 +12224,7 @@ class Event extends AppModel
         foreach($attributes as $attribute) {
             $conditions[] = array('AND' => array(
                 'Attribute.object_relation' => $attribute['object_relation'],
-                'Attribute.value' => $attribute['value'],
+                'Attribute.value' => $this->__storedValue($attribute['type'], $attribute['value']),
                 'Attribute.type' => $attribute['type']
             ));
         }
@@ -8305,24 +12249,27 @@ class Event extends AppModel
         return 0;
     }
 
+    /**
+     * @param mixed $type
+     * @param mixed $value
+     * @return mixed The value as MISP would store it, so a lookup finds it
+     */
+    private function __storedValue($type, $value)
+    {
+        return is_string($type) && is_scalar($value) ? $this->Attribute->massageValue($type, (string)$value) : $value;
+    }
+
     private function __findOriginalUUID($attribute_type, $attribute_value, $event_id)
     {
-        $original_uuid = $this->Object->Attribute->find(
-            'first',
-            array(
-                'conditions' => array(
-                    'Attribute.event_id' => $event_id,
-                    'Attribute.deleted' => 0,
-                    'Attribute.object_id' => 0,
-                    'Attribute.type' => $attribute_type,
-                    'Attribute.value' => $attribute_value
-                ),
-                'recursive' => -1,
-                'fields' => array('Attribute.uuid', 'Attribute.id')
-            )
-        );
+        $attribute_value = $this->__storedValue($attribute_type, $attribute_value);
+        $original_uuid = $this->__caseTwin($event_id, $attribute_type, $attribute_value);
         if (!empty($original_uuid)) {
-            return $original_uuid['Attribute'];
+            return $original_uuid;
+        }
+        $value = (string)$attribute_value;
+        $ids = ClassRegistry::init('Value')->caseIdsFor([$value])[$value] ?? [];
+        if (empty($ids)) {
+            return [];
         }
         $original_uuid = $this->Object->find(
             'first',
@@ -8331,7 +12278,7 @@ class Event extends AppModel
                     'Attribute.event_id' => $event_id,
                     'Attribute.deleted' => 0,
                     'Attribute.type' => $attribute_type,
-                    'Attribute.value1' => $attribute_value,
+                    'Attribute.value1_id' => $ids,
                     'Object.event_id' => $event_id
                 ),
                 'recursive' => -1,
@@ -8349,6 +12296,58 @@ class Event extends AppModel
             )
         );
         return (!empty($original_uuid)) ? ['uuid' => $original_uuid['Object']['uuid']] : $original_uuid;
+    }
+
+    /**
+     * The attribute the event holds outside objects with this type and
+     * value up to case, its own spelling first. Accents are not folded: an
+     * accent can make a different domain.
+     *
+     * @param int $eventId
+     * @param string $type
+     * @param string $value
+     * @param string|null $category
+     * @param array|null $caseIds As Value::caseIdsFor() returns them
+     * @return array `uuid` and `id`, or none
+     */
+    private function __caseTwin($eventId, $type, $value, $category = null, $caseIds = null)
+    {
+        $value = (string)$value;
+        $parts = $this->Attribute->valueParts($type, $value);
+        if (empty($parts)) {
+            return [];
+        }
+        if ($caseIds === null) {
+            $caseIds = ClassRegistry::init('Value')->caseIdsFor($parts);
+        }
+        $first = $caseIds[$parts[0]] ?? [];
+        $second = isset($parts[1]) ? ($caseIds[$parts[1]] ?? []) : null;
+        if (empty($first) || $second === []) {
+            return [];
+        }
+        $conditions = [
+            'Attribute.event_id' => $eventId,
+            'Attribute.deleted' => 0,
+            'Attribute.object_id' => 0,
+            'Attribute.type' => $type,
+            'Attribute.value1_id' => $first,
+            'Attribute.value2_id' => $second,
+        ];
+        if ($category !== null) {
+            $conditions['Attribute.category'] = $category;
+        }
+        $twin = [];
+        $rows = $this->Attribute->find('all', [
+            'conditions' => $conditions,
+            'recursive' => -1,
+            'fields' => ['Attribute.id', 'Attribute.uuid', 'Attribute.value'],
+        ]);
+        foreach ($rows as $row) {
+            if (empty($twin) || $row['Attribute']['value'] === $value) {
+                $twin = ['uuid' => $row['Attribute']['uuid'], 'id' => $row['Attribute']['id']];
+            }
+        }
+        return $twin;
     }
 
     /**
@@ -8373,10 +12372,16 @@ class Event extends AppModel
         if ($attribute['distribution'] != 4) {
             $attribute['sharing_group_id'] = 0;
         }
+        $attribute = $this->SharingGroup->restrictElementToUsableGroup($user, $attribute);
         if (!empty($attribute['data']) && !empty($attribute['encrypt'])) {
             $attribute = $this->Attribute->onDemandEncrypt($attribute);
         }
         $this->Attribute->create();
+        // Object-attribute capture only creates new attributes; strip any client id so it
+        // cannot redirect save() onto an arbitrary attribute (object_id/event_id are forced
+        // above, but the primary key is not, and there is no fieldList here).
+        unset($attribute['id']);
+        unset($attribute[$this->Attribute->alias]);
         $attribute_save = $this->Attribute->save($attribute, ['parentEvent' => $event]);
         if ($attribute_save) {
             if (!empty($attribute['Tag'])) {
@@ -8476,15 +12481,1574 @@ class Event extends AppModel
     }
 
     /**
+     * Write enrichment results into an event, synchronously, and say what
+     * became of each one.
+     *
+     * An enrichment answer as the Value Intelligence stores it keeps no object
+     * template, so each object's is resolved here by name.
+     *
+     * @param array $user
+     * @param array $event As fetchSimpleEvent returns it
+     * @param array $data `Attribute[]`, `Object[]` (each with its own
+     *   `ObjectReference[]`), and `ObjectReference[]` from an object the
+     *   event already holds; every element carries a client uuid, and a result
+     *   may carry `origins`, the uuids of the attributes it was asked about,
+     *   whose distribution caps its own, and `cap` {distribution,
+     *   sharing_group_id}, which caps it too. An object may name its
+     *   `template_uuid` and `template_version`.
+     * @return array `results`: sent uuid => `state` saved|existing|failed,
+     *   the `uuid` the event holds it under, a `message` when failed; and
+     *   the overall `message`
+     */
+    public function saveEnrichmentResults(array $user, array $event, array $data)
+    {
+        $eventId = $event['Event']['id'];
+        $distribution = $this->Attribute->defaultDistribution();
+        $origins = $this->__enrichmentSharing($eventId, $distribution, $data);
+        $capped = $this->__enrichmentCap($eventId);
+        $sharingFor = function ($result) use ($origins, $capped) {
+            return $capped($origins($result), $result['cap'] ?? null);
+        };
+        $attributeFields = array_flip(['uuid', 'type', 'category', 'value', 'to_ids', 'comment', 'object_relation']);
+        $types = $this->Attribute->typeDefinitions;
+        // The category MISP would give it on save, so the duplicate check
+        // compares like with like.
+        $shape = function (array $attribute, array $sharing) use ($attributeFields, $types) {
+            $attribute = array_intersect_key($attribute, $attributeFields) + $sharing;
+            if (empty($attribute['category']) && isset($types[$attribute['type'] ?? '']['default_category'])) {
+                $attribute['category'] = $types[$attribute['type']]['default_category'];
+            }
+            return $attribute;
+        };
+        $resolved = ['Attribute' => [], 'Object' => []];
+        $results = [];
+        $sentAttributes = $sentObjects = [];
+        $originReferences = is_array($data['ObjectReference'] ?? null) ? $data['ObjectReference'] : [];
+
+        foreach ($data['Attribute'] ?? [] as $attribute) {
+            if (is_array($attribute) && Validation::uuid($attribute['uuid'] ?? '')) {
+                unset($attribute['object_relation']);
+                $resolved['Attribute'][] = $shape($attribute, $sharingFor($attribute));
+                $sentAttributes[] = $attribute['uuid'];
+            }
+        }
+        // MISP would save a case variant as a new attribute
+        $twins = $this->__enrichmentCaseTwins($eventId, $resolved['Attribute']);
+        $resolved['Attribute'] = array_values(array_filter($resolved['Attribute'], function (array $attribute) use ($twins) {
+            return !isset($twins[$attribute['uuid']]);
+        }));
+
+        $templates = [];
+        $objectTemplate = ClassRegistry::init('ObjectTemplate');
+        foreach ($data['Object'] ?? [] as $object) {
+            if (!is_array($object) || !Validation::uuid($object['uuid'] ?? '')) {
+                continue;
+            }
+            $name = (string)($object['name'] ?? '');
+            $templateUuid = is_string($object['template_uuid'] ?? null) && Validation::uuid($object['template_uuid']) ? $object['template_uuid'] : null;
+            $templateVersion = isset($object['template_version']) && ctype_digit((string)$object['template_version']) ? (int)$object['template_version'] : null;
+            $templateKey = $name . '|' . $templateUuid . '|' . $templateVersion;
+            if (!array_key_exists($templateKey, $templates)) {
+                $disabled = false;
+                $found = $objectTemplate->findForObject($name, $templateUuid, $templateVersion, $disabled);
+                $templates[$templateKey] = $disabled ? false : $found;
+            }
+            if (empty($templates[$templateKey])) {
+                $results[$object['uuid']] = [
+                    'state' => 'failed',
+                    'message' => $templates[$templateKey] === false
+                        ? __('The object template “%s” is not enabled on this instance.', $name)
+                        : __('No object template is named "%s".', $name),
+                ];
+                continue;
+            }
+            $template = $templates[$templateKey]['ObjectTemplate'];
+            $name = $template['name'];
+            $sharing = $sharingFor($object);
+            $attributes = [];
+            foreach ($object['Attribute'] ?? [] as $attribute) {
+                if (is_array($attribute) && Validation::uuid($attribute['uuid'] ?? '')) {
+                    $attributes[] = $shape($attribute, $capped($sharing, $attribute['cap'] ?? null));
+                }
+            }
+            $references = [];
+            foreach ($object['ObjectReference'] ?? [] as $reference) {
+                if ($this->__enrichmentReference($reference)) {
+                    $references[] = [
+                        'object_uuid' => $object['uuid'],
+                        'referenced_uuid' => $twins[$reference['referenced_uuid']] ?? $reference['referenced_uuid'],
+                        'relationship_type' => $reference['relationship_type'],
+                    ];
+                }
+            }
+            $resolvedObject = [
+                'uuid' => $object['uuid'],
+                'name' => $name,
+                'meta-category' => $template['meta-category'],
+                'template_uuid' => $template['uuid'],
+                'template_version' => $template['version'],
+                'comment' => (string)($object['comment'] ?? ''),
+                'Attribute' => $attributes,
+                'ObjectReference' => $references,
+            ] + $sharing;
+            // Saved before, from this origin or another: the event keeps its
+            // copy, and gains this origin's reference.
+            $duplicate = $this->Object->duplicateObjectUuid($resolvedObject, $eventId);
+            if ($duplicate) {
+                $results[$object['uuid']] = ['state' => 'existing', 'uuid' => $duplicate];
+                foreach ($references as $reference) {
+                    $originReferences[] = array_merge($reference, ['object_uuid' => $duplicate]);
+                }
+                continue;
+            }
+            $resolved['Object'][] = $resolvedObject;
+            $sentObjects[] = $object['uuid'];
+            foreach ($attributes as $attribute) {
+                $sentAttributes[] = $attribute['uuid'];
+            }
+        }
+
+        $message = '';
+        $outcome = ['recovered' => [], 'failed' => []];
+        if (!empty($resolved['Attribute']) || !empty($resolved['Object'])) {
+            $message = $this->processModuleResultsData($user, $resolved, $eventId, '', false, false, false, $outcome);
+        }
+        $recovered = $twins + $outcome['recovered'];
+
+        $referenceErrors = 0;
+        foreach ($originReferences as $reference) {
+            if (!$this->__enrichmentReference($reference) || !Validation::uuid($reference['object_uuid'] ?? '')) {
+                continue;
+            }
+            $reference = [
+                'object_uuid' => $reference['object_uuid'],
+                'referenced_uuid' => $recovered[$reference['referenced_uuid']] ?? $reference['referenced_uuid'],
+                'relationship_type' => $reference['relationship_type'],
+            ];
+            $objectId = $this->Object->find('first', [
+                'recursive' => -1,
+                'conditions' => ['Object.uuid' => $reference['object_uuid'], 'Object.event_id' => $eventId, 'Object.deleted' => 0],
+                'fields' => ['Object.id'],
+            ]);
+            if (empty($objectId)) {
+                $referenceErrors++;
+                continue;
+            }
+            $exists = $this->Object->ObjectReference->hasAny([
+                'ObjectReference.object_id' => $objectId['Object']['id'],
+                'ObjectReference.referenced_uuid' => $reference['referenced_uuid'],
+                'ObjectReference.relationship_type' => $reference['relationship_type'],
+                'ObjectReference.event_id' => $eventId,
+                'ObjectReference.deleted' => 0,
+            ]);
+            if (!$exists && $this->Object->ObjectReference->smartSave($reference, $eventId) !== true) {
+                $referenceErrors++;
+            }
+        }
+        if ($referenceErrors) {
+            $message .= ' ' . __n('A reference could not be saved.', '%s references could not be saved.', $referenceErrors, $referenceErrors);
+        }
+
+        $held = [
+            'attribute' => $this->__uuidsInEvent($this->Attribute, $sentAttributes, $eventId),
+            'object' => $this->__uuidsInEvent($this->Object, $sentObjects, $eventId),
+        ];
+        foreach (['attribute' => $sentAttributes, 'object' => $sentObjects] as $kind => $uuids) {
+            foreach ($uuids as $uuid) {
+                if (isset($held[$kind][$uuid])) {
+                    $results[$uuid] = ['state' => 'saved', 'uuid' => $uuid];
+                } elseif (isset($recovered[$uuid])) {
+                    $results[$uuid] = ['state' => 'existing', 'uuid' => $recovered[$uuid]];
+                } else {
+                    $results[$uuid] = ['state' => 'failed'];
+                }
+            }
+        }
+        return ['results' => $results, 'message' => trim($message)];
+    }
+
+    /**
+     * The results the event already holds as attributes outside objects,
+     * with the value as MISP would store it, up to case.
+     *
+     * @param int $eventId
+     * @param array $attributes As saveEnrichmentResults() shapes them
+     * @return array sent uuid => held uuid
+     */
+    private function __enrichmentCaseTwins($eventId, array $attributes)
+    {
+        $values = $parts = [];
+        foreach ($attributes as $i => $attribute) {
+            if (!is_string($attribute['type'] ?? null) || !is_scalar($attribute['value'] ?? null)) {
+                continue;
+            }
+            $values[$i] = $this->Attribute->massageValue($attribute['type'], (string)$attribute['value']);
+            foreach ($this->Attribute->valueParts($attribute['type'], $values[$i]) as $part) {
+                $parts[$part] = true;
+            }
+        }
+        if (empty($parts)) {
+            return [];
+        }
+        $caseIds = ClassRegistry::init('Value')->caseIdsFor(array_map('strval', array_keys($parts)));
+        $twins = [];
+        foreach ($values as $i => $value) {
+            $attribute = $attributes[$i];
+            $twin = $this->__caseTwin($eventId, $attribute['type'], $value, $attribute['category'] ?? null, $caseIds);
+            if (!empty($twin)) {
+                $twins[$attribute['uuid']] = $twin['uuid'];
+            }
+        }
+        return $twins;
+    }
+
+    /**
+     * How each enrichment result is shared: the default distribution, unless
+     * the narrowest of its `origins` (attribute uuids) in this event is
+     * narrower, in which case the result takes that origin's distribution and
+     * sharing group. An origin is as narrow as the narrowest of itself, its
+     * object and the event. Origins elsewhere, or values, leave the default.
+     *
+     * @param int $eventId
+     * @param int|string $default
+     * @param array $data As saveEnrichmentResults() takes it
+     * @return callable Given a result, returns its distribution fields
+     */
+    private function __enrichmentSharing($eventId, $default, array $data)
+    {
+        $originsOf = function ($result) {
+            $origins = is_array($result) && is_array($result['origins'] ?? null) ? $result['origins'] : [];
+            return array_values(array_filter($origins, function ($uuid) {
+                return is_string($uuid) && Validation::uuid($uuid);
+            }));
+        };
+        $uuids = [];
+        foreach (array_merge($data['Attribute'] ?? [], $data['Object'] ?? []) as $result) {
+            $uuids = array_merge($uuids, $originsOf($result));
+        }
+        $defaultSharing = ['distribution' => $default];
+        if (empty($uuids)) {
+            return function () use ($defaultSharing) {
+                return $defaultSharing;
+            };
+        }
+
+        $event = $this->find('first', [
+            'conditions' => ['Event.id' => $eventId],
+            'fields' => ['Event.distribution', 'Event.sharing_group_id'],
+            'recursive' => -1,
+        ]);
+        $eventLevel = [(int)$event['Event']['distribution'], $event['Event']['sharing_group_id']];
+        $attributes = $this->Attribute->find('all', [
+            'conditions' => [
+                'Attribute.uuid' => array_values(array_unique($uuids)),
+                'Attribute.event_id' => $eventId,
+                'Attribute.deleted' => 0,
+            ],
+            'fields' => ['Attribute.uuid', 'Attribute.distribution', 'Attribute.sharing_group_id', 'Attribute.object_id'],
+            'recursive' => -1,
+        ]);
+        $objectIds = array_values(array_filter(array_unique(Hash::extract($attributes, '{n}.Attribute.object_id'))));
+        $objects = empty($objectIds) ? [] : Hash::combine($this->Object->find('all', [
+            'conditions' => ['Object.id' => $objectIds],
+            'fields' => ['Object.id', 'Object.distribution', 'Object.sharing_group_id'],
+            'recursive' => -1,
+        ]), '{n}.Object.id', '{n}.Object');
+
+        $rank = function (array $level) {
+            return DistributionLevel::reachRank($level);
+        };
+        $narrowest = function (array $levels) use ($rank) {
+            $out = null;
+            foreach ($levels as $level) {
+                if ($out === null || $rank($level) < $rank($out)) {
+                    $out = $level;
+                }
+            }
+            return $out;
+        };
+        $levelOf = [];
+        foreach ($attributes as $row) {
+            $attribute = $row['Attribute'];
+            $chain = [$eventLevel];
+            $object = $objects[$attribute['object_id']] ?? null;
+            if ($object !== null && (int)$object['distribution'] !== 5) {
+                $chain[] = [(int)$object['distribution'], $object['sharing_group_id']];
+            }
+            if ((int)$attribute['distribution'] !== 5) {
+                $chain[] = [(int)$attribute['distribution'], $attribute['sharing_group_id']];
+            }
+            $levelOf[strtolower($attribute['uuid'])] = $narrowest($chain);
+        }
+        $defaultLevel = (int)$default === 5 ? $eventLevel : [(int)$default, null];
+
+        return function ($result) use ($originsOf, $levelOf, $narrowest, $rank, $defaultLevel, $defaultSharing) {
+            $levels = [];
+            foreach ($originsOf($result) as $uuid) {
+                if (isset($levelOf[strtolower($uuid)])) {
+                    $levels[] = $levelOf[strtolower($uuid)];
+                }
+            }
+            $origin = empty($levels) ? null : $narrowest($levels);
+            if ($origin === null) {
+                return $defaultSharing;
+            }
+            if (!DistributionLevel::reachesFewer($origin, $defaultLevel)) {
+                return $defaultSharing;
+            }
+            return $origin[0] === 4
+                ? ['distribution' => 4, 'sharing_group_id' => $origin[1]]
+                : ['distribution' => $origin[0]];
+        };
+    }
+
+    /**
+     * A result's `cap`, {distribution, sharing_group_id}, narrows the sharing
+     * it would get otherwise, as a narrower origin does.
+     *
+     * @param int $eventId
+     * @return callable Given a result's sharing and its cap, returns its sharing
+     */
+    private function __enrichmentCap($eventId)
+    {
+        $eventLevel = null;
+        return function (array $sharing, $cap) use ($eventId, &$eventLevel) {
+            if (!is_array($cap) || !isset($cap['distribution']) || !in_array((int)$cap['distribution'], [0, 1, 2, 3, 4], true)) {
+                return $sharing;
+            }
+            $limit = [(int)$cap['distribution'], null];
+            if ($limit[0] === 4) {
+                $group = $cap['sharing_group_id'] ?? null;
+                $limit = is_scalar($group) && ctype_digit((string)$group) && (int)$group > 0 ? [4, (string)(int)$group] : [0, null];
+            }
+            $level = [(int)$sharing['distribution'], $sharing['sharing_group_id'] ?? null];
+            if ($level[0] === 5) {
+                if ($eventLevel === null) {
+                    $event = $this->find('first', [
+                        'conditions' => ['Event.id' => $eventId],
+                        'fields' => ['Event.distribution', 'Event.sharing_group_id'],
+                        'recursive' => -1,
+                    ]);
+                    $eventLevel = [(int)$event['Event']['distribution'], $event['Event']['sharing_group_id']];
+                }
+                $level = $eventLevel;
+            }
+            if (!DistributionLevel::reachesFewer($limit, $level)) {
+                return $sharing;
+            }
+            return $limit[0] === 4
+                ? ['distribution' => 4, 'sharing_group_id' => $limit[1]]
+                : ['distribution' => $limit[0]];
+        };
+    }
+
+    /**
+     * @param mixed $reference
+     * @return bool
+     */
+    private function __enrichmentReference($reference)
+    {
+        return is_array($reference)
+            && Validation::uuid($reference['referenced_uuid'] ?? '')
+            && is_string($reference['relationship_type'] ?? null)
+            && trim($reference['relationship_type']) !== '';
+    }
+
+    /**
+     * @param AppModel $model Attribute or Object
+     * @param array $uuids
+     * @param int $eventId
+     * @return array uuid => true, for those the event holds
+     */
+    private function __uuidsInEvent($model, array $uuids, $eventId)
+    {
+        if (empty($uuids)) {
+            return [];
+        }
+        $found = $model->find('column', [
+            'conditions' => [
+                $model->alias . '.uuid' => $uuids,
+                $model->alias . '.event_id' => $eventId,
+                $model->alias . '.deleted' => 0,
+            ],
+            'fields' => [$model->alias . '.uuid'],
+        ]);
+        return array_fill_keys($found, true);
+    }
+
+    /**
+     * What a user enriched, read as they see it, and how far what a module
+     * found from it may be shared.
+     *
+     * The cap is the narrowest of the event, the object and the attribute
+     * (an inheriting level adds nothing). Two different sharing groups in
+     * that chain, or one the user cannot use, cap to the user's organisation.
+     *
+     * @param array $user
+     * @param array $origin `model` (Attribute or Object) and `id`
+     * @return array `event` (id, uuid, orgc_id, info, distribution,
+     *   sharing_group_id, threat_level_id); `attribute`, the enriched
+     *   attribute or null;
+     *   `object`, the enriched object or the one the attribute sits in, with
+     *   the attributes the user sees, or null; `cap` {distribution,
+     *   sharing_group_id, set_by: event|object|attribute, reason: null,
+     *   sharing_groups or sharing_group_unusable}
+     * @throws NotFoundException
+     */
+    public function extensionEnrichmentOrigin(array $user, array $origin)
+    {
+        $model = $origin['model'] ?? null;
+        $id = $origin['id'] ?? null;
+        if (!in_array($model, ['Attribute', 'Object'], true) || !is_scalar($id) || !ctype_digit((string)$id)) {
+            throw new NotFoundException(__('Invalid origin.'));
+        }
+        $attribute = $object = $objectLevel = null;
+        if ($model === 'Attribute') {
+            $rows = $this->Attribute->fetchAttributes($user, [
+                'conditions' => ['Attribute.id' => (int)$id],
+                'flatten' => 1,
+            ]);
+            if (empty($rows)) {
+                throw new NotFoundException(__('Invalid attribute.'));
+            }
+            $attribute = $rows[0]['Attribute'];
+            $eventId = $attribute['event_id'];
+            if (!empty($attribute['object_id'])) {
+                $objectLevel = [(int)$rows[0]['Object']['distribution'], $rows[0]['Object']['sharing_group_id']];
+                $object = $this->__visibleObject($user, $attribute['object_id']);
+            }
+        } else {
+            $object = $this->__visibleObject($user, $id);
+            if ($object === null) {
+                throw new NotFoundException(__('Invalid object.'));
+            }
+            $eventId = $object['event_id'];
+            $objectLevel = [(int)$object['distribution'], $object['sharing_group_id']];
+        }
+        $event = $this->find('first', [
+            'recursive' => -1,
+            'conditions' => ['Event.id' => $eventId],
+            'fields' => ['Event.id', 'Event.uuid', 'Event.orgc_id', 'Event.info', 'Event.distribution', 'Event.sharing_group_id', 'Event.threat_level_id'],
+        ]);
+        if (empty($event)) {
+            throw new NotFoundException(__('Invalid event.'));
+        }
+        $chain = ['event' => [(int)$event['Event']['distribution'], $event['Event']['sharing_group_id']]];
+        if ($objectLevel !== null && $objectLevel[0] !== 5) {
+            $chain['object'] = $objectLevel;
+        }
+        if ($attribute !== null && (int)$attribute['distribution'] !== 5) {
+            $chain['attribute'] = [(int)$attribute['distribution'], $attribute['sharing_group_id']];
+        }
+        return [
+            'event' => $event['Event'],
+            'attribute' => $attribute,
+            'object' => $object,
+            'cap' => $this->__narrowestReach($user, $chain),
+        ];
+    }
+
+    /**
+     * Write one module's answer on another event's attribute or object into
+     * an extension of that event, at once, and say what became of each result.
+     *
+     * Nothing is written to the extended event. What it already holds is
+     * skipped; additions to its object become a new object of the same
+     * template that `extends` it; everything is capped at the origin's reach.
+     *
+     * @param array $user
+     * @param array $origin As extensionEnrichmentOrigin() takes it
+     * @param int $targetId The user's organisation's extension of the
+     *   origin's event; whether the user may modify it is the caller's check
+     * @param array $resolved `Attribute`, `Object`, `EventReport` and `Tag`,
+     *   as the results screen posts them
+     * @param string $defaultComment
+     * @return array See __extensionOutcome()
+     * @throws NotFoundException|ForbiddenException
+     */
+    public function saveModuleResultsIntoExtension(array $user, array $origin, $targetId, array $resolved, $defaultComment = '')
+    {
+        $source = $this->extensionEnrichmentOrigin($user, $origin);
+        $target = $this->__extensionTarget($user, $targetId, $source['event']);
+        $targetId = (int)$target['Event']['id'];
+        $capTo = $this->__extensionCapper($user, $source['cap'], $target);
+        // The object's id stays until it is matched against the enriched one
+        $listOf = function ($key, $keepId = false) use ($resolved) {
+            $list = [];
+            foreach (is_array($resolved[$key] ?? null) ? $resolved[$key] : [] as $item) {
+                if (is_array($item)) {
+                    if (!$keepId) {
+                        unset($item['id']);
+                    }
+                    $item['uuid'] = $this->__resultUuid($item);
+                    $list[] = $item;
+                }
+            }
+            return $list;
+        };
+        $attributes = $listOf('Attribute');
+        $objects = $listOf('Object', true);
+        $reports = $listOf('EventReport');
+
+        $sentUuids = ['Attribute' => array_column($attributes, 'uuid'), 'Object' => [], 'EventReport' => array_column($reports, 'uuid')];
+        foreach ($objects as $object) {
+            $sentUuids['Object'][] = $object['uuid'];
+            foreach (is_array($object['Attribute'] ?? null) ? $object['Attribute'] : [] as $objectAttribute) {
+                if (is_array($objectAttribute) && is_string($objectAttribute['uuid'] ?? null)) {
+                    $sentUuids['Attribute'][] = $objectAttribute['uuid'];
+                }
+            }
+        }
+        $baseHeld = $this->__uuidsHeldBy((int)$source['event']['id'], $sentUuids);
+
+        $results = $capped = $kinds = $tagsDropped = [];
+        $shaped = [];
+        foreach ($attributes as $attribute) {
+            $uuid = $attribute['uuid'];
+            if (isset($baseHeld['Attribute'][strtolower($uuid)]) || $this->__isEnrichedAttribute($attribute, $source['attribute'])) {
+                $results[$uuid] = $this->__skippedAsBase('attribute', $this->__resultTagNames($attribute['Tag'] ?? []));
+                continue;
+            }
+            [$attribute, $capped[$uuid]] = $capTo($attribute);
+            $shaped['Attribute'][] = $attribute;
+            $kinds[$uuid] = 'attribute';
+        }
+
+        $initial = $source['object'];
+        $partials = $remap = $parts = [];
+        foreach ($objects as $object) {
+            $uuid = $object['uuid'];
+            $sentId = $object['id'] ?? null;
+            unset($object['id']);
+            $isInitial = $initial !== null && (
+                strtolower($uuid) === strtolower($initial['uuid'])
+                || (is_scalar($sentId) && (string)$sentId === (string)$initial['id'])
+            );
+            if ($isInitial) {
+                $remap[strtolower($uuid)] = $initial['uuid'];
+                $partial = $this->__extensionPartialObject($object, $initial, $baseHeld, $capTo);
+                if (isset($partial['skip'])) {
+                    $results[$uuid] = $partial['skip'];
+                    continue;
+                }
+                $partials[$partial['object']['uuid']] = $uuid;
+                $capped[$uuid] = $partial['capped'];
+                $tagsDropped[$uuid] = $partial['tags_dropped'];
+                $kinds[$uuid] = 'object';
+                $parts[$uuid] = array_column($partial['object']['Attribute'], 'uuid');
+                $shaped['Object'][] = $partial['object'];
+                continue;
+            }
+            if (isset($baseHeld['Object'][strtolower($uuid)])) {
+                $results[$uuid] = $this->__skippedAsBase('object', []);
+                continue;
+            }
+            [$object, $capped[$uuid]] = $capTo($object);
+            $objectAttributes = [];
+            foreach (is_array($object['Attribute'] ?? null) ? $object['Attribute'] : [] as $objectAttribute) {
+                if (!is_array($objectAttribute)) {
+                    continue;
+                }
+                unset($objectAttribute['id']);
+                $objectAttribute['uuid'] = $this->__resultUuid($objectAttribute);
+                if (isset($baseHeld['Attribute'][strtolower($objectAttribute['uuid'])])) {
+                    $objectAttribute['uuid'] = CakeText::uuid();
+                }
+                [$objectAttribute, $attributeCapped] = $capTo($objectAttribute);
+                $capped[$uuid] = $capped[$uuid] ?: $attributeCapped;
+                $objectAttributes[] = $objectAttribute;
+            }
+            $object['Attribute'] = $objectAttributes;
+            $object['ObjectReference'] = $this->__referencesFrom($object, $uuid);
+            $shaped['Object'][] = $object;
+            $kinds[$uuid] = 'object';
+            $parts[$uuid] = array_column($objectAttributes, 'uuid');
+        }
+        if (!empty($shaped['Object'])) {
+            foreach ($shaped['Object'] as &$object) {
+                foreach ($object['ObjectReference'] as &$reference) {
+                    $reference['referenced_uuid'] = $remap[strtolower($reference['referenced_uuid'])] ?? $reference['referenced_uuid'];
+                }
+            }
+            unset($object, $reference);
+        }
+
+        foreach ($reports as $report) {
+            $uuid = $report['uuid'];
+            if (isset($baseHeld['EventReport'][strtolower($uuid)])) {
+                $results[$uuid] = $this->__skippedAsBase('report', []);
+                continue;
+            }
+            [$report, $capped[$uuid]] = $capTo($report);
+            $shaped['EventReport'][] = $report;
+            $kinds[$uuid] = 'report';
+        }
+        $eventTags = array_values(array_filter(is_array($resolved['Tag'] ?? null) ? $resolved['Tag'] : [], 'is_array'));
+        if (!empty($eventTags)) {
+            $shaped['Tag'] = $eventTags;
+        }
+
+        $sent = ['Attribute' => [], 'Object' => [], 'EventReport' => []];
+        $models = ['attribute' => 'Attribute', 'object' => 'Object', 'report' => 'EventReport'];
+        $savedAs = array_flip($partials);
+        foreach ($kinds as $uuid => $kind) {
+            $sent[$models[$kind]][] = $savedAs[$uuid] ?? $uuid;
+        }
+        // The same answer imported twice carries the same uuids
+        $heldBefore = [
+            'Attribute' => $this->__uuidsInEvent($this->Attribute, $sent['Attribute'], $targetId),
+            'Object' => $this->__uuidsInEvent($this->Object, $sent['Object'], $targetId),
+            'EventReport' => $this->__uuidsInEvent($this->EventReport, $sent['EventReport'], $targetId),
+        ];
+
+        $message = '';
+        $outcome = ['recovered' => [], 'failed' => []];
+        if (!empty($shaped)) {
+            $message = $this->processModuleResultsData($user, $shaped, $targetId, $defaultComment, false, false, false, $outcome);
+        }
+
+        $held = [
+            'Attribute' => $this->__uuidsInEvent($this->Attribute, array_merge($sent['Attribute'], ...array_values($parts)), $targetId),
+            'Object' => $this->__uuidsInEvent($this->Object, $sent['Object'], $targetId),
+            'EventReport' => $this->__uuidsInEvent($this->EventReport, $sent['EventReport'], $targetId),
+        ];
+        foreach ($kinds as $uuid => $kind) {
+            $as = $savedAs[$uuid] ?? $uuid;
+            if (isset($heldBefore[$models[$kind]][$as])) {
+                $results[$uuid] = ['kind' => $kind, 'state' => 'existing', 'uuid' => $as];
+            } elseif (isset($held[$models[$kind]][$as])) {
+                $results[$uuid] = ['kind' => $kind, 'state' => 'saved', 'uuid' => $as];
+                $lost = count(array_diff_key(array_flip($parts[$uuid] ?? []), $held['Attribute']));
+                if ($lost > 0) {
+                    $results[$uuid]['attributes_failed'] = $lost;
+                }
+            } elseif (isset($outcome['recovered'][$as])) {
+                $results[$uuid] = ['kind' => $kind, 'state' => 'existing', 'uuid' => $outcome['recovered'][$as]];
+            } else {
+                $results[$uuid] = ['kind' => $kind, 'state' => 'failed'];
+            }
+            if (!empty($capped[$uuid]) && $results[$uuid]['state'] === 'saved') {
+                $results[$uuid]['capped'] = $capped[$uuid];
+            }
+            if (!empty($tagsDropped[$uuid])) {
+                $results[$uuid]['tags_dropped'] = $tagsDropped[$uuid];
+            }
+        }
+        return $this->__extensionOutcome($targetId, $results, trim((string)$message));
+    }
+
+    /**
+     * Write the rows of a legacy-format module's answer on another event's
+     * attribute into an extension of that event, at once. Never proposals.
+     *
+     * @param array $user
+     * @param array $origin As extensionEnrichmentOrigin() takes it
+     * @param int $targetId As saveModuleResultsIntoExtension() takes it
+     * @param array $items The rows the freetext results screen posts
+     * @param string $defaultComment
+     * @return array See __extensionOutcome(); results keyed by row index
+     * @throws NotFoundException|ForbiddenException
+     */
+    public function saveFreeTextIntoExtension(array $user, array $origin, $targetId, array $items, $defaultComment = '')
+    {
+        $source = $this->extensionEnrichmentOrigin($user, $origin);
+        $target = $this->__extensionTarget($user, $targetId, $source['event']);
+        $targetId = (int)$target['Event']['id'];
+        $capTo = $this->__extensionCapper($user, $source['cap'], $target);
+        $types = $this->Attribute->typeDefinitions;
+
+        $results = $entries = $concrete = $expanding = [];
+        foreach ($items as $i => $item) {
+            if (!is_array($item) || !is_string($item['type'] ?? null) || !is_scalar($item['value'] ?? null)) {
+                $results[$i] = ['kind' => 'attribute', 'state' => 'failed', 'message' => __('Not an attribute.')];
+                continue;
+            }
+            unset($item['id'], $item['uuid']);
+            if ($this->__isEnrichedAttribute($item, $source['attribute'])) {
+                $results[$i] = $this->__skippedAsBase('attribute', $this->__moduleResultTagNames($item['tags'] ?? []));
+                continue;
+            }
+            $entry = ['kind' => 'attribute'];
+            $kept = $this->__moduleResultTagNames($item['remove_tags'] ?? []);
+            unset($item['remove_tags']);
+            if (!empty($kept)) {
+                $entry['tags_kept'] = $kept;
+            }
+            [$item, $cap] = $capTo($item);
+            if (!empty($cap)) {
+                $entry['capped'] = $cap;
+            }
+            $entries[$i] = $entry;
+            if (isset($types[$item['type']]) && $item['type'] !== 'malware-sample') {
+                if (empty($item['category']) && isset($types[$item['type']]['default_category'])) {
+                    $item['category'] = $types[$item['type']]['default_category'];
+                }
+                $item['uuid'] = CakeText::uuid();
+                $concrete[$i] = $item;
+            } else {
+                $expanding[$i] = $item;
+            }
+        }
+
+        $rowOf = array_flip(array_map(function ($item) {
+            return $item['uuid'];
+        }, $concrete));
+        foreach ($this->__enrichmentCaseTwins($targetId, array_values($concrete)) as $uuid => $twin) {
+            $i = $rowOf[$uuid];
+            unset($entries[$i]['capped']);
+            $results[$i] = $entries[$i] + ['state' => 'existing', 'uuid' => $twin];
+            unset($concrete[$i]);
+        }
+        $send = array_merge(array_values($concrete), array_values($expanding));
+        $saved = empty($send) ? [] : $this->processFreeTextData($user, $send, $targetId, $defaultComment, false, false, false, true);
+        $savedValues = [];
+        foreach (is_array($saved) ? $saved : [] as $row) {
+            if (isset($row['Attribute']['value'])) {
+                $savedValues[] = (string)$row['Attribute']['value'];
+            }
+        }
+        $held = $this->__uuidsInEvent($this->Attribute, array_column($concrete, 'uuid'), $targetId);
+        foreach ($concrete as $i => $item) {
+            $results[$i] = isset($held[$item['uuid']])
+                ? $entries[$i] + ['state' => 'saved', 'uuid' => $item['uuid']]
+                : array_diff_key($entries[$i], ['capped' => true]) + ['state' => 'failed'];
+        }
+        foreach ($expanding as $i => $item) {
+            $value = (string)$item['value'];
+            $found = false;
+            foreach ($savedValues as $savedValue) {
+                if ($savedValue === $value || strpos($savedValue, $value . '|') === 0) {
+                    $found = true;
+                    break;
+                }
+            }
+            $results[$i] = $found
+                ? $entries[$i] + ['state' => 'saved']
+                : array_diff_key($entries[$i], ['capped' => true]) + ['state' => 'failed'];
+        }
+        ksort($results);
+        $counts = array_count_values(array_column($results, 'state'));
+        $message = __n('%s attribute created.', '%s attributes created.', $counts['saved'] ?? 0, $counts['saved'] ?? 0);
+        return $this->__extensionOutcome($targetId, $results, $message);
+    }
+
+    /**
+     * What the results screen offers when an enrichment's results go to the
+     * user's organisation's extension of the event rather than the event.
+     *
+     * @param array $user
+     * @param array $origin As extensionEnrichmentOrigin() takes it
+     * @param callable $mayModify Given an event row, whether the user may
+     *   modify it
+     * @param bool $mayTag Whether the user may tag an extension they made
+     * @param array $mergedIds Extensions merged into the view the enrichment
+     *   was started from
+     * @return array `origin`, `base`, `cap` (with `label` and `message`),
+     *   `allowed`, `candidates`, `more_candidates`, `selected` (an id or
+     *   "new"), `new`, `tags` (null when no tag can be offered)
+     * @throws NotFoundException
+     */
+    public function extensionImportChoice(array $user, array $origin, callable $mayModify, $mayTag, array $mergedIds = [])
+    {
+        $source = $this->extensionEnrichmentOrigin($user, $origin);
+        $base = $source['event'];
+        $orgc = $this->Orgc->find('first', [
+            'recursive' => -1,
+            'conditions' => ['Orgc.id' => $base['orgc_id']],
+            'fields' => ['Orgc.id', 'Orgc.name'],
+        ]);
+        $orgName = $orgc['Orgc']['name'] ?? '';
+        $tags = $mayTag ? $this->extendedEventTags($user) : null;
+        $candidates = $this->__extensionCandidates($user, $base, $mayModify, $mergedIds, $tags ?? []);
+        $cap = $source['cap'];
+        $cap['label'] = $this->__levelLabel($cap['distribution'], $cap['sharing_group_id']);
+        $cap['message'] = $this->__capMessage($source, $orgName, $cap['label']);
+
+        $object = $source['object'];
+        if ($source['attribute'] !== null) {
+            $originView = [
+                'model' => 'Attribute',
+                'id' => (int)$source['attribute']['id'],
+                'type' => $source['attribute']['type'],
+                'value' => $source['attribute']['value'],
+                'object' => $object === null ? null : ['id' => (int)$object['id'], 'name' => $object['name']],
+            ];
+        } else {
+            $originView = ['model' => 'Object', 'id' => (int)$object['id'], 'name' => $object['name']];
+        }
+        if ($tags !== null) {
+            $tags = ['namespace' => self::EXTENDED_EVENT_TAXONOMY, 'entries' => array_map(function (array $entry) {
+                unset($entry['tag_id']);
+                return $entry;
+            }, $tags)];
+        }
+        return [
+            'origin' => $originView,
+            'base' => [
+                'id' => (int)$base['id'],
+                'uuid' => $base['uuid'],
+                'info' => $base['info'],
+                'orgc' => ['id' => (int)$base['orgc_id'], 'name' => $orgName],
+                'distribution' => (int)$base['distribution'],
+                'sharing_group_id' => (int)$base['distribution'] === 4 ? (int)$base['sharing_group_id'] : null,
+                'threat_level_id' => (int)$base['threat_level_id'],
+            ],
+            'cap' => $cap,
+            'allowed' => $this->__extensionAllowedLevels($cap),
+            'candidates' => $candidates['list'],
+            'more_candidates' => $candidates['more'],
+            'selected' => $candidates['selected'],
+            'new' => $this->__newExtensionDefaults($user, $base),
+            'tags' => $tags,
+        ];
+    }
+
+    /**
+     * The tags of the `extended-event` taxonomy the user could set on an
+     * event, when the instance has the taxonomy enabled.
+     *
+     * @param array $user
+     * @return array|null In the taxonomy's order: `name`, `expanded`,
+     *   `description`, `colour`, `default`, `tag_id` (null until the tag
+     *   exists); null when the taxonomy is not enabled
+     */
+    public function extendedEventTags(array $user)
+    {
+        $Taxonomy = ClassRegistry::init('Taxonomy');
+        $enabled = $Taxonomy->find('first', [
+            'recursive' => -1,
+            'conditions' => ['Taxonomy.namespace' => self::EXTENDED_EVENT_TAXONOMY, 'Taxonomy.enabled' => 1],
+            'fields' => ['Taxonomy.id'],
+        ]);
+        if (empty($enabled)) {
+            return null;
+        }
+        $taxonomy = $Taxonomy->getTaxonomy($enabled['Taxonomy']['id']);
+        if (empty($taxonomy['entries'])) {
+            return null;
+        }
+        App::uses('ColourPaletteTool', 'Tools');
+        $palette = (new ColourPaletteTool())->generatePaletteFromString(self::EXTENDED_EVENT_TAXONOMY, count($taxonomy['entries']));
+        $restrictedFromUser = function (array $tag) use ($user) {
+            if (!empty($user['Role']['perm_site_admin'])) {
+                return false;
+            }
+            return ((int)$tag['org_id'] !== 0 && (int)$tag['org_id'] !== (int)$user['org_id'])
+                || ((int)$tag['user_id'] !== 0 && (int)$tag['user_id'] !== (int)$user['id']);
+        };
+        $entries = [];
+        foreach ($taxonomy['entries'] as $k => $entry) {
+            $tag = $entry['existing_tag']['Tag'] ?? null;
+            if ($tag !== null && (!empty($tag['hide_tag']) || !empty($tag['local_only']) || $restrictedFromUser($tag))) {
+                continue;
+            }
+            $entries[] = [
+                'name' => $entry['tag'],
+                'expanded' => $entry['expanded'],
+                'description' => $entry['description'] ?? null,
+                'colour' => $tag['colour'] ?? ($entry['colour'] ?? $palette[$k]),
+                'default' => $entry['tag'] === self::EXTENDED_EVENT_DEFAULT_TAG,
+                'tag_id' => $tag === null ? null : (int)$tag['id'],
+            ];
+        }
+        return $entries;
+    }
+
+    /**
+     * Create the user's organisation's extension of $base that an
+     * enrichment's results are about to be saved into. Unpublished.
+     *
+     * @param array $user
+     * @param array $base The extended event, as extensionEnrichmentOrigin()
+     *   returns `event`
+     * @param array $fields `info`, `date`, `threat_level_id`, `analysis`,
+     *   `distribution`, `sharing_group_id`; a missing one takes its default
+     * @return array `id` of the new event, or `errors` by field
+     */
+    public function createEnrichmentExtension(array $user, array $base, array $fields)
+    {
+        $defaults = $this->__newExtensionDefaults($user, $base);
+        $value = function ($field) use ($fields, $defaults) {
+            return array_key_exists($field, $fields) ? $fields[$field] : $defaults[$field];
+        };
+        $inRange = function ($raw, $min, $max) {
+            if (!is_int($raw) && !(is_string($raw) && ctype_digit($raw))) {
+                return null;
+            }
+            return (int)$raw >= $min && (int)$raw <= $max ? (int)$raw : null;
+        };
+        $errors = [];
+        $info = $value('info');
+        $info = is_string($info) ? trim($info) : '';
+        if ($info === '') {
+            $errors['info'] = __('Give the extension a title.');
+        }
+        $date = $value('date');
+        $parsed = is_string($date) ? DateTime::createFromFormat('!Y-m-d', $date) : false;
+        if (!$parsed || $parsed->format('Y-m-d') !== $date) {
+            $errors['date'] = __('The date must read YYYY-MM-DD.');
+        }
+        $threatLevel = $inRange($value('threat_level_id'), 1, 4);
+        if ($threatLevel === null) {
+            $errors['threat_level_id'] = __('Invalid threat level.');
+        }
+        $analysis = $inRange($value('analysis'), 0, 2);
+        if ($analysis === null) {
+            $errors['analysis'] = __('Invalid analysis level.');
+        }
+        $distribution = $inRange($value('distribution'), 0, 4);
+        $sharingGroupId = 0;
+        if ($distribution === null) {
+            $errors['distribution'] = __('Invalid distribution.');
+        } elseif ($distribution === 4) {
+            $sharingGroupId = $inRange($value('sharing_group_id'), 1, PHP_INT_MAX);
+            if ($sharingGroupId === null || !$this->SharingGroup->canUse($user, $sharingGroupId)) {
+                $errors['sharing_group_id'] = __('Invalid sharing group or not authorised.');
+            }
+        }
+        if (!empty($errors)) {
+            return ['errors' => $errors];
+        }
+        $data = ['Event' => [
+            'info' => $info,
+            'date' => $date,
+            'threat_level_id' => $threatLevel,
+            'analysis' => $analysis,
+            'distribution' => $distribution,
+            'sharing_group_id' => $sharingGroupId,
+            'extends_uuid' => $base['uuid'],
+            'orgc_id' => $user['org_id'],
+            'published' => 0,
+        ]];
+        $created = 0;
+        $validationErrors = [];
+        $result = $this->_add($data, false, $user, $user['org_id'], null, false, null, $created, $validationErrors);
+        if ($result !== true || empty($this->id)) {
+            return ['errors' => ['extension_event' => is_string($result) ? $result : __('The extension could not be created.')]];
+        }
+        return ['id' => (int)$this->id];
+    }
+
+    /**
+     * Attach `extended-event` tags to an extension, creating the ones the
+     * instance does not have yet. Whether the user may tag it is the
+     * caller's check.
+     *
+     * @param array $user
+     * @param array $target The extension
+     * @param array $names
+     * @return array `added`, `present`, `refused`: tag names
+     */
+    public function attachExtensionTags(array $user, array $target, array $names)
+    {
+        $out = ['added' => [], 'present' => [], 'refused' => []];
+        $entries = [];
+        foreach ($this->extendedEventTags($user) ?? [] as $entry) {
+            $entries[mb_strtolower($entry['name'])] = $entry;
+        }
+        $wanted = [];
+        foreach ($names as $name) {
+            $entry = is_string($name) ? ($entries[mb_strtolower($name)] ?? null) : null;
+            if ($entry === null) {
+                $out['refused'][] = is_scalar($name) ? (string)$name : '';
+                continue;
+            }
+            $wanted[$entry['name']] = $entry;
+        }
+        $missing = array_keys(array_filter($wanted, function (array $entry) {
+            return $entry['tag_id'] === null;
+        }));
+        if (!empty($missing)) {
+            ClassRegistry::init('Taxonomy')->addTags(self::EXTENDED_EVENT_TAXONOMY, $missing);
+        }
+        $eventId = (int)$target['Event']['id'];
+        foreach ($wanted as $name => $entry) {
+            $tagId = $entry['tag_id'] ?? $this->EventTag->Tag->captureTag(['name' => $name], $user, true);
+            $nothingToChange = false;
+            if (empty($tagId) || !$this->EventTag->attachTagToEvent($eventId, ['id' => $tagId], $nothingToChange)) {
+                $out['refused'][] = $name;
+                continue;
+            }
+            if ($nothingToChange) {
+                $out['present'][] = $name;
+                continue;
+            }
+            $out['added'][] = $name;
+            $this->loadLog()->createLogEntry(
+                $user,
+                'tag',
+                'Event',
+                $eventId,
+                sprintf('Attached tag (%s) "%s" to event (%s)', $tagId, $name, $eventId),
+                sprintf('Event (%s) tagged as Tag (%s)', $eventId, $tagId)
+            );
+        }
+        if (!empty($out['added'])) {
+            $this->unpublishEvent($target);
+        }
+        return $out;
+    }
+
+    /**
+     * @param array $user
+     * @param array $base As extensionEnrichmentOrigin() returns `event`
+     * @param callable $mayModify
+     * @param array $mergedIds
+     * @param array $tags As extendedEventTags() returns them
+     * @return array `list`, `more` (not listed), `selected` (an id or "new")
+     */
+    private function __extensionCandidates(array $user, array $base, callable $mayModify, array $mergedIds, array $tags)
+    {
+        $conditions = $this->createEventConditions($user);
+        $conditions['AND'][] = ['Event.extends_uuid' => $base['uuid'], 'Event.orgc_id' => $user['org_id']];
+        $rows = $this->find('all', [
+            'recursive' => -1,
+            'conditions' => $conditions,
+            'fields' => [
+                'Event.id', 'Event.uuid', 'Event.info', 'Event.timestamp', 'Event.published',
+                'Event.attribute_count', 'Event.distribution', 'Event.sharing_group_id',
+                'Event.org_id', 'Event.orgc_id', 'Event.user_id', 'Event.protected',
+            ],
+            'order' => ['Event.timestamp DESC', 'Event.id DESC'],
+        ]);
+        $rows = array_values(array_filter($rows, $mayModify));
+        if (empty($rows)) {
+            return ['list' => [], 'more' => 0, 'selected' => 'new'];
+        }
+        $merged = array_flip(array_map('intval', $mergedIds));
+        $selectedAt = 0;
+        foreach ($rows as $i => $row) {
+            if (isset($merged[(int)$row['Event']['id']])) {
+                $selectedAt = $i;
+                break;
+            }
+        }
+        $listed = array_slice($rows, 0, self::EXTENSION_CANDIDATES_LISTED, true);
+        $listed[$selectedAt] = $rows[$selectedAt];
+
+        $tagNames = [];
+        foreach ($tags as $entry) {
+            if ($entry['tag_id'] !== null) {
+                $tagNames[$entry['tag_id']] = $entry['name'];
+            }
+        }
+        $carried = [];
+        if (!empty($tagNames)) {
+            $links = $this->EventTag->find('all', [
+                'recursive' => -1,
+                'conditions' => [
+                    'EventTag.event_id' => array_map(function (array $row) {
+                        return (int)$row['Event']['id'];
+                    }, array_values($listed)),
+                    'EventTag.tag_id' => array_keys($tagNames),
+                ],
+                'fields' => ['EventTag.event_id', 'EventTag.tag_id'],
+            ]);
+            foreach ($links as $link) {
+                $carried[(int)$link['EventTag']['event_id']][(int)$link['EventTag']['tag_id']] = true;
+            }
+        }
+        $groupIds = [];
+        foreach ($listed as $row) {
+            if ((int)$row['Event']['distribution'] === 4) {
+                $groupIds[] = (int)$row['Event']['sharing_group_id'];
+            }
+        }
+        $groupNames = empty($groupIds) ? [] : $this->SharingGroup->find('list', [
+            'recursive' => -1,
+            'conditions' => ['SharingGroup.id' => array_values(array_unique($groupIds))],
+            'fields' => ['SharingGroup.id', 'SharingGroup.name'],
+        ]);
+        $list = [];
+        foreach ($listed as $row) {
+            $event = $row['Event'];
+            $id = (int)$event['id'];
+            $groupId = (int)$event['distribution'] === 4 ? (int)$event['sharing_group_id'] : null;
+            $list[] = [
+                'id' => $id,
+                'uuid' => $event['uuid'],
+                'info' => $event['info'],
+                'timestamp' => (int)$event['timestamp'],
+                'published' => (bool)$event['published'],
+                'attribute_count' => (int)$event['attribute_count'],
+                'distribution' => (int)$event['distribution'],
+                'sharing_group_id' => $groupId,
+                'sharing_group_name' => $groupId === null ? null : ($groupNames[$groupId] ?? null),
+                'merged' => isset($merged[$id]),
+                'tags' => array_values(array_intersect_key($tagNames, $carried[$id] ?? [])),
+            ];
+        }
+        return [
+            'list' => $list,
+            'more' => count($rows) - count($listed),
+            'selected' => (int)$rows[$selectedAt]['Event']['id'],
+        ];
+    }
+
+    /**
+     * @param array $user
+     * @param array $base As extensionEnrichmentOrigin() returns `event`
+     * @return array A new extension's fields as first offered, and
+     *   `distribution_fallback` when the base's sharing group was replaced
+     */
+    private function __newExtensionDefaults(array $user, array $base)
+    {
+        $distribution = (int)$base['distribution'];
+        $sharingGroupId = $distribution === 4 ? (int)$base['sharing_group_id'] : null;
+        $fallback = null;
+        if ($distribution === 4 && !$this->SharingGroup->canUse($user, $sharingGroupId)) {
+            $distribution = 0;
+            $sharingGroupId = null;
+            $fallback = 'sharing_group_unusable';
+        }
+        return [
+            'info' => __('%s — enrichment', $base['info']),
+            'date' => date('Y-m-d'),
+            'threat_level_id' => (int)($base['threat_level_id'] ?? 0) ?: 4,
+            'analysis' => 0,
+            'distribution' => $distribution,
+            'sharing_group_id' => $sharingGroupId,
+            'distribution_fallback' => $fallback,
+        ];
+    }
+
+    /**
+     * @param array $cap As extensionEnrichmentOrigin() returns it
+     * @return array `distributions` a result may take without being capped,
+     *   and `sharing_group_id`, the only group allowed, or null for any
+     */
+    private function __extensionAllowedLevels(array $cap)
+    {
+        $limit = [(int)$cap['distribution'], $cap['sharing_group_id']];
+        $distributions = [];
+        foreach ([0, 1, 2, 3] as $level) {
+            if (!DistributionLevel::reachesFewer($limit, [$level, null])) {
+                $distributions[] = $level;
+            }
+        }
+        if ($limit[0] !== 0) {
+            $distributions[] = 4;
+        }
+        return [
+            'distributions' => $distributions,
+            'sharing_group_id' => $limit[0] === 4 ? (int)$limit[1] : null,
+        ];
+    }
+
+    /**
+     * @param int $distribution
+     * @param int|null $sharingGroupId
+     * @return string The level's name, or the sharing group's
+     */
+    private function __levelLabel($distribution, $sharingGroupId)
+    {
+        if ((int)$distribution === 4 && $sharingGroupId !== null) {
+            $group = $this->SharingGroup->find('first', [
+                'recursive' => -1,
+                'conditions' => ['SharingGroup.id' => $sharingGroupId],
+                'fields' => ['SharingGroup.name'],
+            ]);
+            if (!empty($group['SharingGroup']['name'])) {
+                return $group['SharingGroup']['name'];
+            }
+        }
+        return DistributionLevel::get($distribution)['label'];
+    }
+
+    /**
+     * Why what a module found from the origin may be shared no wider than
+     * the cap, in one sentence.
+     *
+     * @param array $source As extensionEnrichmentOrigin() returns it
+     * @param string $orgName The extended event's creator
+     * @param string $label The cap's level, named
+     * @return string
+     */
+    private function __capMessage(array $source, $orgName, $label)
+    {
+        $cap = $source['cap'];
+        $attribute = $source['attribute'];
+        $object = $source['object'];
+        if ($attribute !== null) {
+            $value = (string)$attribute['value'];
+            $subject = mb_strlen($value) > 64 ? mb_substr($value, 0, 63) . '…' : $value;
+        } else {
+            $subject = __('this %s object', $object['name']);
+        }
+        if ($cap['reason'] === 'sharing_groups') {
+            return __('%s shared %s within two different sharing groups. No level reaches only the organisations in both, so what was found from it stays in your organisation.', $orgName, $subject);
+        }
+        if ($cap['reason'] === 'sharing_group_unusable') {
+            $by = ['event' => $source['event'], 'object' => $object, 'attribute' => $attribute][$cap['set_by']] ?? null;
+            $group = $by === null ? null : $this->__levelLabel(4, $by['sharing_group_id']);
+            if ($group === null || $group === DistributionLevel::get(4)['label']) {
+                return __('%s shared %s within a sharing group your organisation cannot share with, so what was found from it stays in your organisation.', $orgName, $subject);
+            }
+            return __('%s shared %s within the sharing group "%s", which your organisation cannot share with, so what was found from it stays in your organisation.', $orgName, $subject, $group);
+        }
+        if ($cap['set_by'] === 'event') {
+            $subject = __('this event');
+        } elseif ($cap['set_by'] === 'object' && $attribute !== null) {
+            $subject = $object === null
+                ? __('the object holding %s', $subject)
+                : __('the %s object holding %s', $object['name'], $subject);
+        }
+        return __('%s shared %s with "%s", so what was found from it goes no wider.', $orgName, $subject, $label);
+    }
+
+    /**
+     * @param array $user
+     * @param int|string $id
+     * @return array|null The object, with the attributes the user sees, or null
+     */
+    private function __visibleObject(array $user, $id)
+    {
+        $rows = $this->Object->fetchObjects($user, [
+            'conditions' => ['Object.id' => (int)$id, 'Object.deleted' => 0],
+        ]);
+        if (empty($rows)) {
+            return null;
+        }
+        $object = $rows[0]['Object'];
+        $object['Attribute'] = array_values(array_filter($rows[0]['Attribute'] ?? [], function ($attribute) {
+            return empty($attribute['deleted']);
+        }));
+        return $object;
+    }
+
+    /**
+     * @param array $user
+     * @param array $chain by => [distribution, sharing_group_id]
+     * @return array As extensionEnrichmentOrigin() returns `cap`
+     */
+    private function __narrowestReach(array $user, array $chain)
+    {
+        $narrowest = $setBy = null;
+        $groups = [];
+        foreach ($chain as $by => $level) {
+            if ($level[0] === 4) {
+                $groups[(string)$level[1]] = true;
+            }
+            if ($narrowest === null || DistributionLevel::reachRank($level) < DistributionLevel::reachRank($narrowest)) {
+                $narrowest = $level;
+                $setBy = $by;
+            }
+        }
+        $reason = null;
+        if (count($groups) > 1) {
+            $reason = 'sharing_groups';
+        } elseif ($narrowest[0] === 4 && !$this->SharingGroup->canUse($user, $narrowest[1])) {
+            $reason = 'sharing_group_unusable';
+        }
+        if ($reason !== null) {
+            $narrowest = [0, null];
+        }
+        return [
+            'distribution' => $narrowest[0],
+            'sharing_group_id' => $narrowest[0] === 4 ? (int)$narrowest[1] : null,
+            'set_by' => $setBy,
+            'reason' => $reason,
+        ];
+    }
+
+    /**
+     * @param array $user
+     * @param int|string $targetId
+     * @param array $base The extended event
+     * @return array The target event
+     * @throws ForbiddenException When it is not the user's organisation's
+     *   extension of $base
+     */
+    private function __extensionTarget(array $user, $targetId, array $base)
+    {
+        $target = is_scalar($targetId) && ctype_digit((string)$targetId) ? $this->find('first', [
+            'recursive' => -1,
+            'conditions' => ['Event.id' => (int)$targetId],
+        ]) : [];
+        if (empty($target)
+            || strtolower((string)$target['Event']['extends_uuid']) !== strtolower($base['uuid'])
+            || (int)$target['Event']['orgc_id'] !== (int)$user['org_id']
+        ) {
+            throw new ForbiddenException(__('The target is not your organisation\'s extension of this event.'));
+        }
+        return $target;
+    }
+
+    /**
+     * @param array $user
+     * @param array $cap As extensionEnrichmentOrigin() returns it
+     * @param array $target The extension
+     * @return callable Given a result, returns it with its distribution
+     *   fields set, and what it was capped to, or null
+     */
+    private function __extensionCapper(array $user, array $cap, array $target)
+    {
+        $limit = [(int)$cap['distribution'], $cap['sharing_group_id'] === null ? null : (string)$cap['sharing_group_id']];
+        $targetLevel = [
+            (int)$target['Event']['distribution'],
+            (int)$target['Event']['distribution'] === 4 ? (string)$target['Event']['sharing_group_id'] : null,
+        ];
+        $default = (int)$this->Attribute->defaultDistribution();
+        $usable = [];
+        $canUse = function ($group) use ($user, &$usable) {
+            $group = (string)$group;
+            if (!isset($usable[$group])) {
+                $usable[$group] = ctype_digit($group) && $this->SharingGroup->canUse($user, (int)$group);
+            }
+            return $usable[$group];
+        };
+        return function (array $result) use ($limit, $targetLevel, $default, $canUse) {
+            $distribution = $result['distribution'] ?? null;
+            $distribution = is_scalar($distribution) && in_array((string)$distribution, ['0', '1', '2', '3', '4', '5'], true)
+                ? (int)$distribution
+                : $default;
+            $group = $result['sharing_group_id'] ?? null;
+            $narrowed = false;
+            if ($distribution === 4 && !(is_scalar($group) && $canUse($group))) {
+                $distribution = 0;
+                $narrowed = true;
+            }
+            $level = $distribution === 5 ? $targetLevel : [$distribution, $distribution === 4 ? (string)$group : null];
+            if (DistributionLevel::reachesFewer($limit, $level)) {
+                [$distribution, $group] = $limit;
+                $narrowed = true;
+            }
+            $result['distribution'] = $distribution;
+            $result['sharing_group_id'] = $distribution === 4 ? (int)$group : 0;
+            $capped = $narrowed
+                ? ['distribution' => $distribution, 'sharing_group_id' => $distribution === 4 ? (int)$group : null]
+                : null;
+            return [$result, $capped];
+        };
+    }
+
+    /**
+     * Additions a module made to the extended event's object, as a new object
+     * of the same template in the extension that `extends` the original.
+     *
+     * @param array $object The module's version of $initial
+     * @param array $initial As __visibleObject() returns it
+     * @param array $baseHeld As __uuidsHeldBy() returns it
+     * @param callable $capTo
+     * @return array `object` and `capped`, or `skip` (an outcome entry)
+     */
+    private function __extensionPartialObject(array $object, array $initial, array $baseHeld, callable $capTo)
+    {
+        $held = [];
+        foreach ($initial['Attribute'] as $attribute) {
+            $held[$attribute['object_relation'] . '|' . $attribute['value']] = true;
+        }
+        $additions = $dropped = [];
+        $capped = null;
+        foreach (is_array($object['Attribute'] ?? null) ? $object['Attribute'] : [] as $attribute) {
+            if (!is_array($attribute) || !is_scalar($attribute['value'] ?? null)) {
+                continue;
+            }
+            if (isset($held[($attribute['object_relation'] ?? '') . '|' . $attribute['value']])) {
+                $dropped = array_merge($dropped, $this->__resultTagNames($attribute['Tag'] ?? []));
+                continue;
+            }
+            unset($attribute['id']);
+            $attribute['uuid'] = $this->__resultUuid($attribute);
+            if (isset($baseHeld['Attribute'][strtolower($attribute['uuid'])])) {
+                $attribute['uuid'] = CakeText::uuid();
+            }
+            [$attribute, $attributeCapped] = $capTo($attribute);
+            $capped = $capped ?: $attributeCapped;
+            $additions[] = $attribute;
+        }
+        if (empty($additions)) {
+            return ['skip' => $this->__skippedAsBase('object', $dropped)];
+        }
+        $template = $this->__objectTemplateWithElements($initial);
+        if (!empty($template)) {
+            $conformity = $this->Object->ObjectTemplate->checkTemplateConformity($template, ['Attribute' => $additions]);
+            if ($conformity !== true) {
+                $skip = ['kind' => 'object', 'state' => 'skipped', 'reason' => 'template', 'message' => $conformity];
+                if (!empty($dropped)) {
+                    $skip['tags_dropped'] = array_values(array_unique($dropped));
+                }
+                return ['skip' => $skip];
+            }
+        }
+        $uuid = CakeText::uuid();
+        $partial = [
+            'uuid' => $uuid,
+            'name' => $initial['name'],
+            'meta-category' => $initial['meta-category'],
+            'description' => $initial['description'] ?? '',
+            'template_uuid' => $initial['template_uuid'],
+            'template_version' => $initial['template_version'],
+            'distribution' => $object['distribution'] ?? null,
+            'sharing_group_id' => $object['sharing_group_id'] ?? null,
+            'Attribute' => $additions,
+        ];
+        // Only what the module brought: the original's own text stays there
+        foreach (['comment', 'first_seen', 'last_seen'] as $field) {
+            if (isset($object[$field]) && $object[$field] !== '' && $object[$field] !== ($initial[$field] ?? null)) {
+                $partial[$field] = $object[$field];
+            }
+        }
+        [$partial, $objectCapped] = $capTo($partial);
+        $references = array_values(array_filter($this->__referencesFrom($object, $uuid), function ($reference) use ($initial) {
+            return strtolower($reference['referenced_uuid']) !== strtolower($initial['uuid']);
+        }));
+        $references[] = ['object_uuid' => $uuid, 'referenced_uuid' => $initial['uuid'], 'relationship_type' => 'extends'];
+        $partial['ObjectReference'] = $references;
+        return ['object' => $partial, 'capped' => $objectCapped ?: $capped, 'tags_dropped' => array_values(array_unique($dropped))];
+    }
+
+    /**
+     * @param array $object As __visibleObject() returns it
+     * @return array|null Its template with its elements, when this instance has it
+     */
+    private function __objectTemplateWithElements(array $object)
+    {
+        if (empty($object['template_uuid'])) {
+            return null;
+        }
+        $find = function (array $conditions) {
+            return $this->Object->ObjectTemplate->find('first', [
+                'recursive' => -1,
+                'conditions' => $conditions,
+                'contain' => ['ObjectTemplateElement'],
+                'order' => ['ObjectTemplate.version DESC'],
+            ]);
+        };
+        $template = $find(['ObjectTemplate.uuid' => $object['template_uuid'], 'ObjectTemplate.version' => $object['template_version']]);
+        return empty($template) ? ($find(['ObjectTemplate.uuid' => $object['template_uuid']]) ?: null) : $template;
+    }
+
+    /**
+     * @param array $object A module result object
+     * @param string $uuid The uuid it is saved under
+     * @return array Its well-formed references, from $uuid
+     */
+    private function __referencesFrom(array $object, $uuid)
+    {
+        $references = [];
+        foreach (is_array($object['ObjectReference'] ?? null) ? $object['ObjectReference'] : [] as $reference) {
+            if ($this->__enrichmentReference($reference)) {
+                $references[] = [
+                    'object_uuid' => $uuid,
+                    'referenced_uuid' => $reference['referenced_uuid'],
+                    'relationship_type' => $reference['relationship_type'],
+                ];
+            }
+        }
+        return $references;
+    }
+
+    /**
+     * @param int $eventId
+     * @param array $uuids Model => uuids
+     * @return array Model => lowercased uuid => true, for those the event
+     *   holds, deleted or not
+     */
+    private function __uuidsHeldBy($eventId, array $uuids)
+    {
+        $held = [];
+        foreach (['Attribute' => $this->Attribute, 'Object' => $this->Object, 'EventReport' => $this->EventReport] as $name => $model) {
+            $list = array_values(array_unique(array_filter($uuids[$name] ?? [], function ($uuid) {
+                return is_string($uuid) && Validation::uuid($uuid);
+            })));
+            $found = empty($list) ? [] : $model->find('column', [
+                'conditions' => [$model->alias . '.uuid' => $list, $model->alias . '.event_id' => $eventId],
+                'fields' => [$model->alias . '.uuid'],
+            ]);
+            $held[$name] = array_fill_keys(array_map('strtolower', $found), true);
+        }
+        return $held;
+    }
+
+    /**
+     * @param array $result
+     * @param array|null $attribute The enriched attribute
+     * @return bool Whether $result is that attribute again, whatever its uuid
+     */
+    private function __isEnrichedAttribute(array $result, $attribute)
+    {
+        return $attribute !== null
+            && ($result['type'] ?? null) === $attribute['type']
+            && is_scalar($result['value'] ?? null)
+            && (string)$result['value'] === (string)$attribute['value'];
+    }
+
+    /**
+     * @param array $result
+     * @return string Its uuid, or a new one
+     */
+    private function __resultUuid(array $result)
+    {
+        return is_string($result['uuid'] ?? null) && Validation::uuid($result['uuid']) ? $result['uuid'] : CakeText::uuid();
+    }
+
+    /**
+     * @param mixed $tags A result's `Tag`
+     * @return array Their names
+     */
+    private function __resultTagNames($tags)
+    {
+        $names = [];
+        foreach (is_array($tags) ? $tags : [] as $tag) {
+            if (is_array($tag) && is_string($tag['name'] ?? null) && trim($tag['name']) !== '') {
+                $names[] = trim($tag['name']);
+            }
+        }
+        return $names;
+    }
+
+    /**
+     * @param string $kind
+     * @param array $tags Tag names that went with it
+     * @return array An outcome entry
+     */
+    private function __skippedAsBase($kind, array $tags)
+    {
+        $entry = ['kind' => $kind, 'state' => 'skipped', 'reason' => 'base'];
+        if (!empty($tags)) {
+            $entry['tags_dropped'] = array_values(array_unique($tags));
+        }
+        return $entry;
+    }
+
+    /**
+     * @param int $eventId
+     * @param array $results key => {kind, state: saved|existing|skipped|failed,
+     *   uuid, reason: base|template, message, capped {distribution,
+     *   sharing_group_id}, tags_dropped, tags_kept, attributes_failed (of a
+     *   saved object)}
+     * @param string $message
+     * @return array `event_id`, `results`, `counts` per state, `capped` and
+     *   `attributes_failed`, `message`
+     */
+    private function __extensionOutcome($eventId, array $results, $message)
+    {
+        $counts = ['saved' => 0, 'existing' => 0, 'skipped' => 0, 'failed' => 0, 'capped' => 0, 'attributes_failed' => 0];
+        foreach ($results as $result) {
+            $counts[$result['state']]++;
+            if (!empty($result['capped'])) {
+                $counts['capped']++;
+            }
+            $counts['attributes_failed'] += $result['attributes_failed'] ?? 0;
+        }
+        return ['event_id' => $eventId, 'results' => $results, 'counts' => $counts, 'message' => $message];
+    }
+
+    /**
      * Attach references to objects faster than CakePHP.
      * @param array $events
      */
-    private function __attachReferences(array &$events)
+    private function __attachReferences(array &$events, $loadedOnly = false)
     {
         $eventIds = [];
+        $objectIds = [];
         foreach ($events as $event) {
             if (!empty($event['Object'])) {
                 $eventIds[] = $event['Event']['id']; // event contains objects
+                foreach ($event['Object'] as $object) {
+                    $objectIds[] = $object['id'];
+                }
             }
         }
         if (!empty($eventIds)) {
@@ -8493,8 +14057,12 @@ class Event extends AppModel
             unset($schema['event_id']);
             unset($schema['source_uuid']);
 
+            $conditions = ['ObjectReference.event_id' => $eventIds];
+            if ($loadedOnly) {
+                $conditions['ObjectReference.object_id'] = $objectIds;
+            }
             $references = $this->Object->ObjectReference->find('all', [
-                'conditions' => ['ObjectReference.event_id' => $eventIds],
+                'conditions' => $conditions,
                 'fields' => array_keys($schema),
                 'recursive' => -1,
             ]);
@@ -8561,10 +14129,19 @@ class Event extends AppModel
      * @param array $events
      * @param bool $excludeLocalTags
      */
-    private function __attachAttributeTags(array &$events, $excludeLocalTags = false)
+    private function __attachAttributeTags(array &$events, $excludeLocalTags = false, $loadedOnly = false)
     {
         $eventIds = array_column(array_column($events, 'Event'), 'id');
         $conditions = ['AttributeTag.event_id' => $eventIds];
+        if ($loadedOnly) {
+            $attributeIds = [];
+            foreach ($events as $event) {
+                foreach ($event['Attribute'] as $attribute) {
+                    $attributeIds[] = $attribute['id'];
+                }
+            }
+            $conditions['AttributeTag.attribute_id'] = $attributeIds ?: [-1];
+        }
         if ($excludeLocalTags) {
             $conditions['AttributeTag.local'] = false;
         }
@@ -8767,11 +14344,17 @@ class Event extends AppModel
      * @param int|false $jobId
      * @param int $elementCounter
      * @param bool $renderView
+     * @param int $skippedElementsCounter Not used
+     * @param array|null $complexQuery the `query` tree, checked and passed only by AppController::restSearch()
      * @return TmpFileTool
      * @throws Exception
      */
-    public function restSearch(array $user, $returnFormat, $filters, $paramsOnly = false, $jobId = false, &$elementCounter = 0, &$renderView = false)
+    public function restSearch(array $user, $returnFormat, $filters, $paramsOnly = false, $jobId = false, &$elementCounter = 0, &$renderView = false, &$skippedElementsCounter = 0, $complexQuery = null)
     {
+        // other callers pass filters straight from the request
+        if (isset($filters['query'])) {
+            throw new BadRequestException(__('The query parameter is only accepted by the restSearch endpoints.'));
+        }
         if (!isset($this->validFormats[$returnFormat][1])) {
             throw new NotFoundException('Invalid output format.');
         }
@@ -8794,9 +14377,10 @@ class Event extends AppModel
         $filters = $this->restSearchFilterMassage($filters, $non_restrictive_export, $user);
 
         $filters = $this->addFiltersFromUserSettings($user, $filters);
+        $compiledQuery = $complexQuery === null ? null : $this->compileComplexQuery($user, $complexQuery, $filters);
         if (empty($exportTool->mock_query_only)) {
             $filters['include_attribute_count'] = 1;
-            $eventid = $this->filterEventIds($user, $filters, $elementCounter);
+            $eventid = $this->filterEventIds($user, $filters, $elementCounter, $compiledQuery['conditions'] ?? null);
             $eventCount = count($eventid);
             $eventids_chunked = $this->clusterEventIds($exportTool, $eventid);
             unset($eventid);
@@ -8824,10 +14408,10 @@ class Event extends AppModel
         $tmpfile = new TmpFileTool();
         $tmpfile->write($exportTool->header($exportToolParams));
         $i = 0;
-        $this->Allowedlist = ClassRegistry::init('Allowedlist');
         $separator = $exportTool->separator($exportToolParams);
         unset($filters['page']);
         unset($filters['limit']);
+        unset($filters['offset']);
         foreach ($eventids_chunked as $chunk) {
             $filters['eventid'] = $chunk;
             if (!empty($filters['tags']['NOT'])) {
@@ -8835,12 +14419,20 @@ class Event extends AppModel
                 $filters['blockedEventReportTags'] = $filters['tags']['NOT'];
                 unset($filters['tags']['NOT']);
             }
+            $filters = $this->addBlockedTags($filters, $compiledQuery['blockedTagIds'] ?? []);
             $result = $this->fetchEvent($user, $filters, true);
-            $result = $this->Allowedlist->removeAllowedlistedFromArray($result, false);
             foreach ($result as $event) {
                 if ($jobId && $i % 10 == 0) {
                     $this->Job->saveField('progress', intval((100 * $i) / $eventCount));
                     $this->Job->saveField('message', 'Converting Event ' . $i . '/' . $eventCount . '.');
+                }
+                if (
+                    !empty($filters['sign']) &&
+                    !empty($event['Event']['protected'])
+                ) {
+                    // Signed along: a receiver that knows it then refuses
+                    // this event without the exact-byte signature
+                    $event['Event']['signature_version'] = 2;
                 }
                 $temp = $exportTool->handler($event, $exportToolParams);
                 if ($temp !== '') {
@@ -8858,6 +14450,49 @@ class Event extends AppModel
         return $tmpfile;
     }
 
+    /**
+     * @param array $user
+     * @param mixed $complexQuery
+     * @param array $filters
+     * @return array conditions for filterEventIds() and the ids of the tags to strip
+     * @throws ComplexQueryException
+     */
+    private function compileComplexQuery(array $user, $complexQuery, array $filters)
+    {
+        App::uses('ComplexEventQueryTool', 'Tools');
+        $tool = new ComplexEventQueryTool($this->Attribute, $user, ComplexQueryTool::limitsFromConfig());
+        if (!empty($filters['order'])) {
+            $tool->validateOrder($filters['order'], self::REST_SEARCH_ORDER_FIELDS, 'Event');
+        }
+        return [
+            'conditions' => $tool->conditions($complexQuery),
+            'blockedTagIds' => $tool->blockedTagIds(),
+        ];
+    }
+
+    /**
+     * @param array $filters
+     * @param array $tagIds
+     * @return array
+     */
+    private function addBlockedTags(array $filters, array $tagIds)
+    {
+        if (empty($tagIds)) {
+            return $filters;
+        }
+        foreach (['blockedAttributeTags', 'blockedEventReportTags'] as $key) {
+            // the legacy filter of the same name may be a single string
+            $blocked = (array)($filters[$key] ?? []);
+            foreach ($tagIds as $tagId) {
+                if (!in_array($tagId, $blocked)) {
+                    $blocked[] = $tagId;
+                }
+            }
+            $filters[$key] = $blocked;
+        }
+        return $filters;
+    }
+
     /*
      *  Receive a list of eventids in the id=>count format
      *  Chunk them by the attribute count to fit the memory limits
@@ -8867,7 +14502,7 @@ class Event extends AppModel
     {
         $memory_in_mb = $this->convert_to_memory_limit_to_mb(ini_get('memory_limit'));
         $default_attribute_memory_coefficient = Configure::check('MISP.default_attribute_memory_coefficient') ? Configure::read('MISP.default_attribute_memory_coefficient') : 80;
-        $default_event_memory_divisor = Configure::check('MISP.default_event_memory_multiplier') ? Configure::read('MISP.default_event_memory_divisor') : 3;
+        $default_event_memory_divisor = Configure::read('MISP.default_event_memory_divisor') ?: 3;
         $memory_scaling_factor = isset($exportTool->memory_scaling_factor) ? $exportTool->memory_scaling_factor : $default_attribute_memory_coefficient;
         // increase the cost per attribute to account for the overhead of object metadata
         $memory_scaling_factor = $memory_scaling_factor / $default_event_memory_divisor;
@@ -8964,7 +14599,13 @@ class Event extends AppModel
                 'disable_correlation' => true
             )
         );
-        if (!$this->Attribute->saveMany($attributes)) {
+        $primed = $this->Attribute->primeValues($attributes);
+        try {
+            $saved = $this->Attribute->saveMany($attributes);
+        } finally {
+            $this->Attribute->releaseValues($primed);
+        }
+        if (!$saved) {
             throw new Exception("Could not save attributes for original file because of validation errors:" . json_encode($this->Attribute->validationErrors));
         }
         return true;
@@ -9148,13 +14789,6 @@ class Event extends AppModel
         return $tags;
     }
 
-    public function recoverEvent($id)
-    {
-        $this->Log = ClassRegistry::init('Log');
-        $result = $this->Log->recoverDeletedEvent($id);
-        return $result;
-    }
-
     /**
      * @param array $event Event with assigned `EventTag`
      * @return string
@@ -9257,120 +14891,6 @@ class Event extends AppModel
         return $banStatus;
     }
 
-    /**
-     * @return array[]
-     * @deprecated
-     */
-    public function exportTypes()
-    {
-        return array(
-            'json' => array(
-                'extension' => '.json',
-                'type' => 'JSON',
-                'scope' => 'Event',
-                'requiresPublished' => 0,
-                'params' => array('includeAttachments' => 1, 'ignore' => 1, 'returnFormat' => 'json'),
-                'description' => __('Click this to download all events and attributes that you have access to in MISP JSON format.'),
-            ),
-            'xml' => array(
-                'extension' => '.xml',
-                'type' => 'XML',
-                'scope' => 'Event',
-                'params' => array('includeAttachments' => 1, 'ignore' => 1, 'returnFormat' => 'xml'),
-                'requiresPublished' => 0,
-                'description' => __('Click this to download all events and attributes that you have access to in MISP XML format.'),
-            ),
-            'csv_sig' => array(
-                'extension' => '.csv',
-                'type' => 'CSV_Sig',
-                'scope' => 'Event',
-                'requiresPublished' => 1,
-                'params' => array('published' => 1, 'to_ids' => 1, 'returnFormat' => 'csv'),
-                'description' => __('Click this to download all attributes that are indicators and that you have access to (except file attachments) in CSV format.'),
-            ),
-            'csv_all' => array(
-                'extension' => '.csv',
-                'type' => 'CSV_All',
-                'scope' => 'Event',
-                'requiresPublished' => 0,
-                'params' => array('ignore' => 1, 'returnFormat' => 'csv'),
-                'description' => __('Click this to download all attributes that you have access to (except file attachments) in CSV format.'),
-            ),
-            'suricata' => array(
-                'extension' => '.rules',
-                'type' => 'Suricata',
-                'scope' => 'Attribute',
-                'requiresPublished' => 1,
-                'params' => array('returnFormat' => 'suricata'),
-                'description' => __('Click this to download all network related attributes that you have access to under the Suricata rule format. Only published events and attributes marked as IDS Signature are exported. Administration is able to maintain an allowedlist containing host, domain name and IP numbers to exclude from the NIDS export.'),
-            ),
-            'snort' => array(
-                'extension' => '.rules',
-                'type' => 'Snort',
-                'scope' => 'Attribute',
-                'requiresPublished' => 1,
-                'params' => array('returnFormat' => 'snort'),
-                'description' => __('Click this to download all network related attributes that you have access to under the Snort rule format. Only published events and attributes marked as IDS Signature are exported. Administration is able to maintain an allowedlist containing host, domain name and IP numbers to exclude from the NIDS export.'),
-            ),
-            'bro' => array(
-                'extension' => '.intel',
-                'type' => 'Bro',
-                'scope' => 'Attribute',
-                'requiresPublished' => 1,
-                'params' => array('returnFormat' => 'bro'),
-                'description' => __('Click this to download all network related attributes that you have access to under the Bro rule format. Only published events and attributes marked as IDS Signature are exported. Administration is able to maintain an allowedlist containing host, domain name and IP numbers to exclude from the NIDS export.'),
-            ),
-            'stix' => array(
-                'extension' => '.xml',
-                'type' => 'STIX',
-                'scope' => 'Event',
-                'requiresPublished' => 1,
-                'params' => array('returnFormat' => 'stix', 'includeAttachments' => 1),
-                'description' => __('Click this to download a STIX document containing the STIX version of all events and attributes that you have access to.')
-            ),
-            'stix2' => array(
-                'extension' => '.json',
-                'type' => 'STIX2',
-                'scope' => 'Event',
-                'requiresPublished' => 1,
-                'params' => array('returnFormat' => 'stix2', 'includeAttachments' => 1),
-                'description' => __('Click this to download a STIX2 document containing the STIX2 version of all events and attributes that you have access to.')
-            ),
-            'rpz' => array(
-                'extension' => '.txt',
-                'type' => 'RPZ',
-                'scope' => 'Attribute',
-                'requiresPublished' => 1,
-                'params' => array('returnFormat' => 'rpz'),
-                'description' => __('Click this to download an RPZ Zone file generated from all ip-src/ip-dst, hostname, domain attributes. This can be useful for DNS level firewalling. Only published events and attributes marked as IDS Signature are exported.')
-            ),
-            'text' => array(
-                'extension' => '.txt',
-                'type' => 'TEXT',
-                'scope' => 'Attribute',
-                'requiresPublished' => 1,
-                'params' => array('returnFormat' => 'text', 'includeAttachments' => 1),
-                'description' => __('Click on one of the buttons below to download all the attributes with the matching type. This list can be used to feed forensic software when searching for suspicious files. Only published events and attributes marked as IDS Signature are exported.')
-            ),
-            'yara' => array(
-                'extension' => '.yara',
-                'type' => 'Yara',
-                'scope' => 'Event',
-                'requiresPublished' => 1,
-                'params' => array('returnFormat' => 'yara'),
-                'description' => __('Click this to download Yara rules generated from all relevant attributes.')
-            ),
-            'yara-json' => array(
-                'extension' => '.json',
-                'type' => 'Yara',
-                'scope' => 'Event',
-                'requiresPublished' => 1,
-                'params' => array('returnFormat' => 'yara-json'),
-                'description' => __('Click this to download Yara rules generated from all relevant attributes. Rules are returned in a JSON format with information about origin (generated or parsed) and validity.')
-            ),
-        );
-    }
-
     private function __prepareEventForPubSub($id, $user, &$fullEvent)
     {
         if ($fullEvent) {
@@ -9436,7 +14956,7 @@ class Event extends AppModel
                     if (empty($analystData['object_type'])) {
                         $analystData['object_type'] = $parentObjectType;
                     }
-                    if (empty($analystData['object_uuid'])) {
+                    if (empty($analystData['object_uuid']) && $analystData['object_type'] === $parentObjectType) {
                         $analystData['object_uuid'] = $parentObjectUUID;
                     }
                     $this->{$type}->captureAnalystData($user, $analystData);
@@ -9445,7 +14965,7 @@ class Event extends AppModel
         }
     }
 
-    public function runWorkflow($event_id, $workflow_ids)
+    public function runWorkflow($event_id, $workflow_ids, $env_vars)
     {
         $this->Workflow = ClassRegistry::init('Workflow');
         $payload = [
@@ -9460,7 +14980,8 @@ class Event extends AppModel
             if (!$this->Workflow->isAdHocWorkflow($workflow_id)) {
                 throw new MethodNotAllowedException("Can only run a Ad-Hoc Workflow");
             }
-            $result = $this->Workflow->executeWorkflow($workflow_id, $payload);
+            $errors = [];
+            $result = $this->Workflow->executeWorkflow($workflow_id, $payload, $errors, $env_vars);
             if (!empty($result['success'])) {
                 $all_results['success_count'] += 1;
             } else {
@@ -9505,6 +15026,7 @@ class Event extends AppModel
         return [
             'clustered_tags' => $trendAnalysis,
             'clustered_events' => $clusteredTags['eventNumberPerRollingWindow'],
+            'tag_counts' => $clusteredTags['tagsPerRollingWindow'],
             'all_tags' => $clusteredTags['allTagsPerPrefix'],
             'all_timestamps' => array_keys($clusteredTags['eventNumberPerRollingWindow']),
         ];
@@ -9520,7 +15042,7 @@ class Event extends AppModel
             foreach ($event['Galaxy'] as $galaxy) {
                 foreach ($galaxy['GalaxyCluster'] as $cluster) {
                     foreach ($cluster['GalaxyClusterRelation'] as $relation) {
-                        if (in_array($relation['referenced_galaxy_cluster_type'], $allowedRelationTypes) && $relation['TargetCluster']['type'] == $mitre_coa_galaxy_type) {
+                        if (in_array($relation['referenced_galaxy_cluster_type'], $allowedRelationTypes) && ($relation['TargetCluster']['type'] ?? null) == $mitre_coa_galaxy_type) {
                             if (!isset($coa[$relation['TargetCluster']['tag_name']])) {
                                 $coa[$relation['TargetCluster']['tag_name']] = $relation['TargetCluster'];
                                 $coa[$relation['TargetCluster']['tag_name']]['occurrence'] = 0;

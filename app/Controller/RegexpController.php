@@ -20,12 +20,28 @@ class RegexpController extends AppController
     {
         $this->loadModel('MispAttribute');
         $types = array_keys($this->MispAttribute->typeDefinitions);
+
         if ($this->request->is('post')) {
+
+            if (!$this->_isRest()) {
+                //Needed to fit the behavior of a list of checkboxes
+                if (!empty($this->request->data['Regexp']['all']) && $this->request->data['Regexp']['all'] == 1) {
+                    $this->request->data['Regexp']['all'] = 1;
+                }
+                elseif (!empty($this->request->data['Regexp']['selected_types'])) {
+                    $this->request->data['Regexp']['all'] = 0;
+                    $selected = $this->request->data['Regexp']['selected_types'];
+                    foreach ($types as $key => $type) {
+                        $this->request->data['Regexp'][$key] = in_array($key, $selected) ? "1" : "0";
+                    }
+                }
+            }
+
             if ($this->request->data['Regexp']['all'] == 1) {
                 $this->Regexp->create();
                 if ($this->Regexp->save($this->request->data)) {
                     $this->Flash->success(__('The Regexp has been saved.'));
-                    $this->redirect(array('action' => 'index'));
+                    return $this->redirect(array('action' => 'index'));
                 } else {
                     if (!($this->Session->check('Message.flash'))) {
                         $this->Flash->error(__('The Regexp could not be saved. Please, try again.'));
@@ -34,27 +50,50 @@ class RegexpController extends AppController
             } else {
                 $success = false;
                 foreach ($types as $key => $type) {
-                    if ($this->request->data['Regexp'][$key] == 1) {
+                    if (isset($this->request->data['Regexp'][$key]) && $this->request->data['Regexp'][$key] == 1) {
                         $this->Regexp->create();
-                        $this->request->data['Regexp']['type'] = $type;
-                        $this->Regexp->save($this->request->data);
+                        $tempData = $this->request->data;
+                        $tempData['Regexp']['type'] = $type;
+                        $this->Regexp->save($tempData);
                         $success = true;
                     }
                 }
                 if ($success) {
                     $this->Flash->success(__('The Regular expressions have been saved.'));
-                    $this->redirect(array('action' => 'index'));
+                    return $this->redirect(array('action' => 'index'));
                 } else {
-                    $this->Flash->error(__('Could not create the Regex entry as no types were selected. Either check "All" or check the types that you wish the Regex to affect.'));
+                    $this->Flash->error(__('Could not create the Regex entry as no types were selected.'));
                 }
             }
+        }
+
+        if(!$this->_isRest()){
+            $this->layout = false;
         }
         $this->set('types', $types);
     }
 
     public function admin_index()
     {
+        $this->__searchConditions('quickFilter');
         $this->AdminCrud->adminIndex();
+        if (!$this->_isRest()) {
+            $this->set('regexpDuplicates', $this->Regexp->duplicates($this->viewVars['list'] ?? []));
+        }
+    }
+
+    private function __searchConditions($param)
+    {
+        $term = $this->request->params['named'][$param] ?? '';
+        if ($term === '') {
+            return;
+        }
+        $needle = '%' . mb_strtolower($term) . '%';
+        $this->paginate['conditions'][] = ['OR' => [
+            'LOWER(Regexp.regexp) LIKE' => $needle,
+            'LOWER(Regexp.replacement) LIKE' => $needle,
+            'LOWER(Regexp.type) LIKE' => $needle,
+        ]];
     }
 
     public function admin_edit($id = null)
@@ -69,12 +108,23 @@ class RegexpController extends AppController
             throw new NotFoundException('Invalid Regexp');
         }
         if ($this->request->is('post') || $this->request->is('put')) {
+            if (!$this->_isRest()) {
+            if (!empty($this->request->data['Regexp']['all']) && $this->request->data['Regexp']['all'] == 1) {
+                $this->request->data['Regexp']['all'] = 1;
+            } elseif (!empty($this->request->data['Regexp']['selected_types'])) {
+                $this->request->data['Regexp']['all'] = 0;
+                $selected = $this->request->data['Regexp']['selected_types'];
+                foreach ($types as $key => $type) {
+                    $this->request->data['Regexp'][$key] = in_array($key, $selected) ? "1" : "0";
+                }
+            }
+        }
             unset($this->request->data['Regexp']['id']);
             // If 'all' is set, it overrides all other type settings. Create an attribute with the "all" setting and save it. Also, delete the original(s)
             if ($this->request->data['Regexp']['all'] == 1) {
                 $oldArray = $this->Regexp->find_similar($id);
                 $this->Regexp->create();
-                $this->request->data['Regexp']['type'] = 'All';
+                $this->request->data['Regexp']['type'] = 'ALL';
                 if ($this->Regexp->save($this->request->data)) {
                     foreach ($oldArray as $old) {
                         $this->Regexp->delete($old[0]);
@@ -151,6 +201,9 @@ class RegexpController extends AppController
             $this->set('value', $values);
         }
         $this->set('types', $types);
+        if(!$this->_isRest()){
+            $this->layout = false;
+        }
         $this->render('admin_add');
     }
 
@@ -159,10 +212,31 @@ class RegexpController extends AppController
         $this->AdminCrud->adminDelete($id);
     }
 
+    public function admin_deleteSelection($id = null)
+    {
+        return $this->CRUD->deleteSelection($id, [
+            'modelName' => 'Regexp',
+            'restName' => 'Regexps',
+            'itemName' => 'regexp',
+            'view' => 'ajax/regexpDeleteConfirmationForm',
+            'checkModifyCallback' => function() {
+                return $this->userRole['perm_regexp_access'];
+            },
+            'multiSuccessMessageCallback' => function($count) {
+                return __n('%s regexp deleted.', '%s regexps deleted.', $count, $count);
+            }
+        ]);
+    }
+
     public function index()
     {
         $this->recursive = 0;
-        $this->set('list', $this->paginate());
+        $this->__searchConditions('value');
+        $list = $this->paginate();
+        $this->set('list', $list);
+        if (!$this->_isRest()) {
+            $this->set('regexpDuplicates', $this->Regexp->duplicates($list));
+        }
     }
 
     public function admin_clean()
@@ -203,24 +277,5 @@ class RegexpController extends AppController
         }
         $this->Flash->info(__('All done! Number of changed attributes: ' . $modifications . ' Number of deletions: ' . count($deletable)));
         $this->redirect(array('action' => 'index'));
-    }
-
-
-    public function cleanRegexModifiers()
-    {
-        $this->request->allowMethod(['post']);
-
-        $entries = $this->Regexp->find('all', array());
-        $changes = 0;
-        foreach ($entries as $entry) {
-            $length = strlen($entry['Regexp']['regexp']);
-            $this->Regexp->sanitizeModifiers($entry['Regexp']['regexp']);
-            if (strlen($entry['Regexp']['regexp']) < $length) {
-                $this->Regexp->save($entry);
-                $changes++;
-            }
-        }
-        $this->Flash->info(__('All done! Found and cleaned ' . $changes . ' potentially malicious regexes.'));
-        $this->redirect('/pages/display/administration');
     }
 }

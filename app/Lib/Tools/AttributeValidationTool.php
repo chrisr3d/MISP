@@ -66,7 +66,6 @@ class AttributeValidationTool
      */
     public static function modifyBeforeValidation($type, $value)
     {
-        $value = self::handle4ByteUnicode($value);
         switch ($type) {
             case 'ip-src':
             case 'ip-dst':
@@ -475,9 +474,23 @@ class AttributeValidationTool
                     return __('Invalid format. Only values shorter than 256 characters that don\'t include any forward or backward slashes are allowed.');
                 }
                 return true;
+            case 'purl':
+                if (is_string($value) && preg_match('~^pkg:[a-z][a-z0-9.-]*/~i', $value)
+                    && !preg_match('/[\x00-\x20\x7f]|%(?![0-9a-f]{2})/i', $value)) {
+                    if (!class_exists(\PackageUrl\PackageUrl::class)) {
+                        return __('Package URL validation requires the Package URL parser. Ask your MISP administrator to run %s.', 'cd app && composer update --no-dev');
+                    }
+                    try {
+                        return \PackageUrl\PackageUrl::fromString($value) !== null;
+                    } catch (\DomainException $e) {
+                        // The PURL parser rejected a component of the identifier.
+                    }
+                }
+                return __('Invalid Package URL. Expected a value such as pkg:pypi/jinja2@3.1.4.');
             case 'mutex':
             case 'process-state':
             case 'snort':
+            case 'suricata':
             case 'bro':
             case 'zeek':
             case 'community-id':
@@ -512,6 +525,9 @@ class AttributeValidationTool
                 return true;
             case 'link':
                 // Moved to a native function whilst still enforcing the scheme as a requirement
+                if (!preg_match('/^https?:\/\//i', $value)) {
+                    return false;
+                }
                 return (bool)filter_var($value, FILTER_VALIDATE_URL);
             case 'hex':
                 return ctype_xdigit($value);
@@ -602,7 +618,7 @@ class AttributeValidationTool
                 return true;*/
             case 'integer':
                 if (is_numeric($value)) {
-                    if (filter_var($value, FILTER_VALIDATE_INT)) {
+                    if (filter_var($value, FILTER_VALIDATE_INT) !== false) {
                         return true;
                     }
                 }
@@ -634,7 +650,7 @@ class AttributeValidationTool
                 }
                 return __('AS number have to be integer between 1 and 4294967295');
             case 'uuid':
-                return preg_match('/[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$/', $value) === 1;
+                return preg_match('/^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$/', $value) === 1;
             case 'chrome-extension-id':
                 return preg_match('/^[a-p]{32}$/', $value) === 1;
             case 'edge-extension-id':
@@ -781,24 +797,5 @@ class AttributeValidationTool
         }
 
         return $value;
-    }
-    
-    /**
-     * Temporary solution for utf8 columns until we migrate to utf8mb4.
-     * via https://stackoverflow.com/questions/16496554/can-php-detect-4-byte-encoded-utf8-chars
-     * @param string $input
-     * @return string
-     */
-    private static function handle4ByteUnicode($input)
-    {
-        return preg_replace(
-            '%(?:
-            \xF0[\x90-\xBF][\x80-\xBF]{2}
-            | [\xF1-\xF3][\x80-\xBF]{3}
-            | \xF4[\x80-\x8F][\x80-\xBF]{2}
-            )%xs',
-            '?',
-            $input
-        );
     }
 }

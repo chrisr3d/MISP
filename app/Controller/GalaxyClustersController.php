@@ -1,5 +1,8 @@
 <?php
 App::uses('AppController', 'Controller');
+App::uses('GalaxyClusterRailCards', 'Tools/RailCards');
+App::uses('GalaxyElementFacets', 'Tools');
+App::uses('ClusterMatrixTool', 'Tools');
 
 /**
  * @property GalaxyCluster $GalaxyCluster
@@ -35,6 +38,15 @@ class GalaxyClustersController extends AppController
         )
     );
 
+    public function beforeFilter()
+    {
+        parent::beforeFilter();
+        // The delete and restore confirmations post a hand-built body through
+        // fetch(), so there is no field hash for _validatePost() to compare.
+        // CSRF is still enforced, through the X-CSRF-Token header.
+        $this->_csrfTokenHeaderOnly(['delete', 'deleteSelection', 'restore']);
+    }
+
     public function index($galaxyId)
     {
         $galaxyId = $this->Toolbox->findIdByUuid($this->GalaxyCluster->Galaxy, $galaxyId);
@@ -48,12 +60,11 @@ class GalaxyClustersController extends AppController
         $exception = false;
         $filters = $this->_harvestParameters($filterData, $exception);
         $aclConditions = $this->GalaxyCluster->buildConditions($this->Auth->user());
-        $contextConditions = array();
         if (empty($filters['context'])) {
             $filters['context'] = 'all';
-        } else {
-            $contextConditions = array('GalaxyCluster.deleted' => false);
         }
+        // Deleted clusters are hidden everywhere except the explicit "deleted" context.
+        $contextConditions = array('GalaxyCluster.deleted' => false);
 
         if ($filters['context'] == 'default') {
             $contextConditions['GalaxyCluster.default'] = true;
@@ -67,7 +78,7 @@ class GalaxyClustersController extends AppController
             $contextConditions['GalaxyCluster.deleted'] = true;
         }
 
-        $this->set('passedArgs', json_encode(array('context' => $filters['context'], 'searchall' => isset($filters['searchall']) ? $filters['searchall'] : '')));
+        $this->set('passedArgs', JsonTool::encodeForScript(array('context' => $filters['context'], 'searchall' => isset($filters['searchall']) ? $filters['searchall'] : '')));
         $this->set('context', $filters['context']);
         $searchConditions = array();
         if (empty($filters['searchall'])) {
@@ -98,6 +109,26 @@ class GalaxyClustersController extends AppController
         }
         $searchConditions['GalaxyCluster.galaxy_id'] = $galaxyId;
 
+        $posted = is_array($this->request->data) ? ($this->request->data['request'] ?? $this->request->data) : [];
+        $metaParams = [];
+        foreach ($this->params['named'] as $name => $value) {
+            if (strpos($name, GalaxyElementFacets::PARAM_PREFIX) === 0) {
+                $metaParams[$name] = is_array($value) ? implode(GalaxyElementFacets::SEPARATOR, $value) : (string)$value;
+            }
+        }
+        foreach (GalaxyElementFacets::filtersFromParams(array_merge($posted, $metaParams)) as $key => $filter) {
+            if ($filter['include']) {
+                $ids = $this->GalaxyCluster->GalaxyElement->clusterIdsWithValue($galaxyId, $key, $filter['include']);
+                $searchConditions['AND'][] = ['GalaxyCluster.id' => $ids ?: [-1]];
+            }
+            if ($filter['exclude']) {
+                $ids = $this->GalaxyCluster->GalaxyElement->clusterIdsWithValue($galaxyId, $key, $filter['exclude']);
+                if ($ids) {
+                    $searchConditions['AND'][] = ['NOT' => ['GalaxyCluster.id' => $ids]];
+                }
+            }
+        }
+
         if ($this->_isRest()) {
             $clusters = $this->GalaxyCluster->find(
                 'all',
@@ -114,6 +145,35 @@ class GalaxyClustersController extends AppController
             );
             return $this->RestResponse->viewData($clusters, $this->response->type());
         }
+
+        // The Filters panel: each facet's values counted beside the other filters
+        $panelFilters = [];
+        App::uses('GalaxyClusterIndexFilters', 'Tools');
+        $panelFilters = GalaxyClusterIndexFilters::fromParams($this->params['named']);
+        $facetRows = $this->GalaxyCluster->indexFilterRows($this->Auth->user(), $galaxyId, [
+            'AND' => [$contextConditions, $searchConditions, $aclConditions],
+        ]);
+        $panel = GalaxyClusterIndexFilters::apply($facetRows['rows'], $panelFilters);
+        if ($panel['ids'] !== null) {
+            $searchConditions['AND'][] = ['GalaxyCluster.id' => $panel['ids'] ?: [-1]];
+        }
+        $this->set('panelFacets', [
+            'counts' => $panel['counts'],
+            'labels' => $facetRows['labels'],
+        ]);
+        $this->set('panelFilters', $panelFilters);
+
+        // For the Deleted toggle: the whole galaxy, whatever the search says.
+        $this->set('deletedCount', $this->GalaxyCluster->find('count', [
+            'recursive' => -1,
+            'conditions' => [
+                'AND' => [
+                    $aclConditions,
+                    'GalaxyCluster.galaxy_id' => $galaxyId,
+                    'GalaxyCluster.deleted' => true,
+                ],
+            ],
+        ]));
 
         $this->paginate['conditions']['AND'][] = $contextConditions;
         $this->paginate['conditions']['AND'][] = $searchConditions;
@@ -140,9 +200,12 @@ class GalaxyClustersController extends AppController
                 $clusters[$k]['GalaxyCluster']['synonyms'][] = $element['value'];
             }
             $clusters[$k]['GalaxyCluster']['event_count'] = 0; // real number is assigned later
+            $clusters[$k]['GalaxyCluster']['attribute_count'] = 0; // real number is assigned later
         }
 
         $eventCountsForTags = $this->GalaxyCluster->Tag->EventTag->countForTags($tagIds, $this->Auth->user());
+        $this->loadModel('AttributeTag');
+        $attributeCountsForTags = $this->AttributeTag->countForTags($tagIds, $this->Auth->user());
 
         $this->loadModel('Sighting');
         $csvForTags = $this->Sighting->tagsSparkline($tagIds, $this->Auth->user(), '0');
@@ -153,6 +216,9 @@ class GalaxyClustersController extends AppController
                 }
                 if (isset($eventCountsForTags[$cluster['GalaxyCluster']['tag_id']])) {
                     $clusters[$k]['GalaxyCluster']['event_count'] = $eventCountsForTags[$cluster['GalaxyCluster']['tag_id']];
+                }
+                if (isset($attributeCountsForTags[$cluster['GalaxyCluster']['tag_id']])) {
+                    $clusters[$k]['GalaxyCluster']['attribute_count'] = $attributeCountsForTags[$cluster['GalaxyCluster']['tag_id']];
                 }
             }
         }
@@ -166,14 +232,20 @@ class GalaxyClustersController extends AppController
         $this->loadModel('Event');
         $distributionLevels = $this->Event->shortDist;
         $this->set('distributionLevels', $distributionLevels);
+        $this->set('clusterFacts', $this->GalaxyCluster->indexCardFacts(
+            $this->Auth->user(),
+            Hash::extract($clusters, '{n}.GalaxyCluster.id')
+        ));
         $this->set('list', $clusters);
         $this->set('galaxy_id', $galaxyId);
         $this->set('custom_cluster_count', $customClusterCount);
+        $this->set('metaFacets', $this->GalaxyCluster->GalaxyElement->filterFacets($this->Auth->user(), $galaxyId));
+        $this->set('metaParams', $metaParams);
 
         if ($this->request->is('ajax')) {
             $this->layout = false;
-            $this->render('ajax/index');
         }
+        $this->render('ajax/index');
     }
 
     /**
@@ -185,9 +257,7 @@ class GalaxyClustersController extends AppController
         $this->GalaxyCluster->includeAnalystDataRecursive = true;
         $cluster = $this->GalaxyCluster->fetchIfAuthorized($this->Auth->user(), $id, 'view', $throwErrors=true, $full=true);
         $tag = $this->GalaxyCluster->Tag->find('first', array(
-            'conditions' => array(
-                'LOWER(name)' => strtolower($cluster['GalaxyCluster']['tag_name']),
-            ),
+            'conditions' => $this->GalaxyCluster->Tag->nameCondition($cluster['GalaxyCluster']['tag_name']),
             'fields' => array('id'),
             'recursive' => -1,
             'contain' => array('EventTag.event_id')
@@ -205,6 +275,18 @@ class GalaxyClustersController extends AppController
         $this->GalaxyCluster->attachExtendByInfo($this->Auth->user(), $clusters);
         $cluster = $clusters[0];
         $cluster = $this->GalaxyCluster->attachExtendFromInfo($this->Auth->user(), $cluster);
+        $matrix = new ClusterMatrixTool($this->Auth->user(), $cluster['GalaxyCluster']);
+        $this->set('matrixReach', $matrix->reachOnLoad());
+        $railCards = new GalaxyClusterRailCards();
+        $clusterId = $cluster['GalaxyCluster']['id'];
+        $this->set('railCards', RailCard::byId([
+            $railCards->slot('cluster-activity', $clusterId),
+        ]));
+        $this->set('elementsJson', $this->GalaxyCluster->GalaxyElement->getExpandedJSONFromElements(
+            array_map(function ($element) {
+                return ['GalaxyElement' => $element];
+            }, $cluster['GalaxyCluster']['GalaxyElement'] ?? [])
+        ));
         $this->set('id', $cluster['GalaxyCluster']['id']);
         $this->set('galaxy', ['Galaxy' => $cluster['GalaxyCluster']['Galaxy']]);
         $this->set('galaxy_id', $cluster['GalaxyCluster']['galaxy_id']);
@@ -224,6 +306,49 @@ class GalaxyClustersController extends AppController
             $this->Flash->warning(__('This cluster is not published. Users will not be able to use it'));
         }
         $this->set('title_for_layout', __('Galaxy cluster %s', $cluster['GalaxyCluster']['value']));
+    }
+
+    /**
+     * Galaxy clusters for an index filter picker, valued by tag name:
+     * GET ?q=<term>, or by UUID with &value=uuid. Narrowed with
+     * &galaxy=<type> (an empty term then lists it), &kill_chain=<tactic>,
+     * &in_use=1, &only=<type>,<type> for a field held to some galaxy types;
+     * &limit= up to 200.
+     */
+    public function pickerSearch()
+    {
+        $this->request->allowMethod(['get']);
+        App::uses('IndexPicker', 'Tools');
+        $valueField = $this->request->query('value') === 'uuid' ? 'uuid' : 'tag_name';
+        return $this->RestResponse->viewData(
+            IndexPicker::clusters($this->Auth->user(), $this->request->query('q'), $valueField, [
+                'galaxy' => $this->request->query('galaxy'),
+                'kill_chain' => $this->request->query('kill_chain'),
+                'in_use' => $this->request->query('in_use') === '1',
+                'limit' => $this->request->query('limit'),
+                'only' => $this->request->query('only'),
+            ]),
+            'json'
+        );
+    }
+
+    /**
+     * One of the cluster page's lazy rail cards.
+     *
+     * @param mixed $id ID or UUID of the cluster
+     * @param string $cardId
+     */
+    public function railCard($id, $cardId)
+    {
+        $user = $this->Auth->user();
+        $cluster = $this->GalaxyCluster->fetchIfAuthorized($user, $id, 'view', true, false);
+        $tag = $this->GalaxyCluster->Tag->find('first', [
+            'conditions' => $this->GalaxyCluster->Tag->nameCondition($cluster['GalaxyCluster']['tag_name']),
+            'fields' => ['id'],
+            'recursive' => -1,
+        ]);
+        $cluster['GalaxyCluster']['tag_id'] = $tag['Tag']['id'] ?? null;
+        $this->_renderRailCard((new GalaxyClusterRailCards())->lazy($cardId, $user, $cluster));
     }
 
     /**
@@ -284,7 +409,10 @@ class GalaxyClustersController extends AppController
             }
             $cluster['GalaxyCluster']['galaxy_id'] = $galaxyId;
             $cluster['GalaxyCluster']['published'] = false;
-            if (isset($cluster['GalaxyCluster']['distribution']) && $cluster['GalaxyCluster']['distribution'] == 4) {
+            if (
+                !empty($cluster['GalaxyCluster']['sharing_group_id']) ||
+                (isset($cluster['GalaxyCluster']['distribution']) && $cluster['GalaxyCluster']['distribution'] == 4)
+            ) {
                 $canSGBeUsed = $this->SharingGroup->checkIfCanBeUsed($this->Auth->user(), $this->_isRest(), $cluster, 'GalaxyCluster');
                 if ($canSGBeUsed !== true) {
                     throw new MethodNotAllowedException($canSGBeUsed);
@@ -365,6 +493,9 @@ class GalaxyClustersController extends AppController
         $sgs = $this->SharingGroup->fetchAllAuthorised($this->Auth->user(), 'name', 1);
         $this->set('sharingGroups', $sgs);
         $this->set('action', 'add');
+        if (!$this->_isRest() && $this->request->is('ajax')) {
+            $this->layout = false;
+        }
     }
 
     /**
@@ -409,14 +540,17 @@ class GalaxyClustersController extends AppController
                 $cluster = array('GalaxyCluster' => $cluster);
             }
             $errors = array();
-            if (!isset($cluster['GalaxyCluster']['uuid'])) {
-                $cluster['GalaxyCluster']['uuid'] = $this->GalaxyCluster->data['GalaxyCluster']['uuid']; // freeze the uuid
+            $authorised = $this->GalaxyCluster->data['GalaxyCluster'];
+            if ($this->__bodyNamesAnotherCluster($cluster, $authorised)) {
+                throw new BadRequestException(__('The galaxy cluster UUID in the request does not match the cluster being edited.'));
             }
-            if (!isset($cluster['GalaxyCluster']['id'])) {
-                $cluster['GalaxyCluster']['id'] = $id;
-            }
+            $cluster['GalaxyCluster']['uuid'] = $authorised['uuid'];
+            $cluster['GalaxyCluster']['id'] = $authorised['id'];
 
-            if (isset($cluster['GalaxyCluster']['distribution']) && $cluster['GalaxyCluster']['distribution'] == 4) {
+            if (
+                !empty($cluster['GalaxyCluster']['sharing_group_id']) ||
+                (isset($cluster['GalaxyCluster']['distribution']) && $cluster['GalaxyCluster']['distribution'] == 4)
+            ) {
                 $canSGBeUsed = $this->SharingGroup->checkIfCanBeUsed($this->Auth->user(), $this->_isRest(), $cluster, 'GalaxyCluster');
                 if ($canSGBeUsed !== true) {
                     throw new MethodNotAllowedException($canSGBeUsed);
@@ -499,12 +633,30 @@ class GalaxyClustersController extends AppController
         $this->set('clusterId', $id);
         $this->set('defaultCluster', $cluster['GalaxyCluster']['default']);
         $this->set('action', 'edit');
+        if (!$this->_isRest() && $this->request->is('ajax')) {
+            $this->layout = false;
+        }
         $this->render('add');
     }
 
     /**
      * @param  mixed $id ID or UUID of the cluster
      */
+    /**
+     * GalaxyCluster::editCluster() saves the cluster named by the body's uuid, not the one authorised.
+     * @param array $data Request data as ['GalaxyCluster' => [...]]
+     * @param array $cluster The cluster the request was authorised for
+     * @return bool
+     */
+    private function __bodyNamesAnotherCluster(array $data, array $cluster)
+    {
+        if (!isset($data['GalaxyCluster']['uuid'])) {
+            return false;
+        }
+        $uuid = $data['GalaxyCluster']['uuid'];
+        return !is_string($uuid) || strtolower($uuid) !== strtolower($cluster['uuid']);
+    }
+
     public function publish($id)
     {
         $cluster = $this->GalaxyCluster->fetchIfAuthorized($this->Auth->user(), $id, 'publish', $throwErrors=true, $full=false);
@@ -544,6 +696,9 @@ class GalaxyClustersController extends AppController
         } else {
             $this->set('cluster', $cluster);
             $this->set('type', 'publish');
+            if (!$this->_isRest() && $this->request->is('ajax')) {
+                $this->layout = false;
+            }
             $this->render('ajax/publishConfirmationForm');
         }
     }
@@ -618,15 +773,97 @@ class GalaxyClustersController extends AppController
     /**
      * @param  mixed $id ID or UUID of the cluster
      */
+    public function deleteSelection($id = null, $hard = false)
+    {
+        $ids = [];
+        if (isset($this->request->data['GalaxyCluster']['ids'])) {
+            $raw = $this->request->data['GalaxyCluster']['ids'];
+            $ids = is_array($raw) ? $raw : json_decode($raw, true);
+        } elseif ($id !== null) {
+            $ids = is_numeric($id) ? [$id] : json_decode(htmlspecialchars_decode(urldecode($id)), true);
+        }
+        $ids = is_array($ids) ? $ids : [];
+
+        if ($this->request->is('post') || $this->request->is('put') || $this->request->is('delete')) {
+            if (!empty($this->request->data['hard'])) {
+                $hard = true;
+            }
+            $deleted = [];
+            foreach ($ids as $cid) {
+                $cluster = $this->GalaxyCluster->fetchIfAuthorized($this->Auth->user(), $cid, 'delete', false, false);
+                if (empty($cluster) || (isset($cluster['authorized']) && $cluster['authorized'] === false)) {
+                    continue;
+                }
+                if ($this->GalaxyCluster->deleteCluster($cluster['GalaxyCluster']['id'], $hard)) {
+                    $deleted[] = $cluster['GalaxyCluster']['id'];
+                }
+            }
+            $count = count($deleted);
+            $message = __n('%s galaxy cluster deleted.', '%s galaxy clusters deleted.', $count, $count);
+            if ($this->request->is('ajax') || $this->_isRest()) {
+                return new CakeResponse([
+                    'body' => json_encode([
+                        'saved' => $count > 0,
+                        'success' => $message,
+                        'errors' => $count > 0 ? '' : __('No galaxy cluster deleted.'),
+                        'ids' => $deleted,
+                    ]),
+                    'status' => 200,
+                    'type' => 'json',
+                ]);
+            }
+            if ($count > 0) {
+                $this->Flash->success($message);
+            } else {
+                $this->Flash->error(__('No galaxy cluster deleted.'));
+            }
+            $this->redirect($this->referer(array('controller' => 'galaxies', 'action' => 'index')));
+        } else {
+            $ids = array_map('intval', $ids);
+            $deletedFlags = empty($ids) ? [] : $this->GalaxyCluster->find('list', [
+                'conditions' => ['GalaxyCluster.id' => $ids],
+                'fields' => ['GalaxyCluster.id', 'GalaxyCluster.deleted'],
+                'recursive' => -1,
+            ]);
+            $liveIds = [];
+            foreach ($deletedFlags as $clusterId => $deleted) {
+                if (!$deleted) {
+                    $liveIds[] = (int)$clusterId;
+                }
+            }
+            $this->set('idArray', $ids);
+            // A selection that is already soft-deleted can only go for good.
+            // The `/true` the index toolbar appends is not a choice: the modal
+            // offers soft or permanent.
+            $this->set('hard', !empty($deletedFlags) && empty($liveIds));
+            $this->set('countedIds', $liveIds);
+            if (!$this->_isRest()) {
+                $this->layout = false;
+            }
+            $this->render('ajax/galaxy_cluster_delete_confirmation');
+        }
+    }
+
     public function delete($id, $hard=false)
     {
         $cluster = $this->GalaxyCluster->fetchIfAuthorized($this->Auth->user(), $id, 'delete', $throwErrors=true, $full=false);
         if ($this->request->is('post')) {
-            if (!empty($this->request->data['hard'])) {
+            if (!empty($this->request->data['hard']) || !empty($this->request->data['GalaxyCluster']['hard'])) {
                 $hard = true;
             }
             $result = $this->GalaxyCluster->deleteCluster($cluster['GalaxyCluster']['id'], $hard=$hard);
             $galaxyId = $cluster['GalaxyCluster']['galaxy_id'];
+            if ($this->request->is('ajax')) {
+                if ($result) {
+                    $message = __(
+                        'Galaxy cluster successfully %s deleted%s.',
+                        $hard ? __('hard') : __('soft'),
+                        $hard ? __(' and added to the block list') : ''
+                    );
+                    return new CakeResponse(['body' => json_encode(['saved' => true, 'success' => $message]), 'status' => 200, 'type' => 'json']);
+                }
+                return new CakeResponse(['body' => json_encode(['saved' => false, 'errors' => __('Galaxy cluster could not be %s deleted.', $hard ? __('hard') : __('soft'))]), 'status' => 200, 'type' => 'json']);
+            }
             if ($result) {
                 $message = __(
                     'Galaxy cluster successfully %s deleted%s.',
@@ -650,8 +887,17 @@ class GalaxyClustersController extends AppController
             }
         } else {
             if ($this->request->is('ajax')) {
+                $isDeleted = !empty($cluster['GalaxyCluster']['deleted']);
                 $this->set('id', $cluster['GalaxyCluster']['id']);
                 $this->set('cluster', $cluster['GalaxyCluster']);
+                $this->set('hard', (bool)$hard || $isDeleted);
+                $this->set('countedIds', $isDeleted ? [] : [(int)$cluster['GalaxyCluster']['id']]);
+                // Opened from the cluster's own page, which a permanent
+                // deletion leaves with nothing to show.
+                $this->set('ownPage', ($this->request->params['named']['origin'] ?? '') === 'view');
+                if (!$this->_isRest()) {
+                    $this->layout = false;
+                }
                 $this->render('ajax/galaxy_cluster_delete_confirmation');
             } else {
                 throw new MethodNotAllowedException(__('This function can only be reached via AJAX.'));
@@ -665,6 +911,12 @@ class GalaxyClustersController extends AppController
         if ($this->request->is('post')) {
             $result = $this->GalaxyCluster->restoreCluster($cluster['GalaxyCluster']['id']);
             $galaxyId = $cluster['GalaxyCluster']['galaxy_id'];
+            if ($this->request->is('ajax')) {
+                if ($result) {
+                    return new CakeResponse(['body' => json_encode(['saved' => true, 'success' => __('Galaxy cluster successfully restored.')]), 'status' => 200, 'type' => 'json']);
+                }
+                return new CakeResponse(['body' => json_encode(['saved' => false, 'errors' => __('Galaxy cluster could not be restored.')]), 'status' => 200, 'type' => 'json']);
+            }
             if ($result) {
                 $message = __('Galaxy cluster successfully restored.');
                 if ($this->_isRest()) {
@@ -683,7 +935,17 @@ class GalaxyClustersController extends AppController
                 }
             }
         } else {
-            throw new MethodNotAllowedException(__('This function can only be reached via POST.'));
+            if ($this->request->is('ajax') || !$this->_isRest()) {
+                $this->set('id', $cluster['GalaxyCluster']['id']);
+                $this->set('cluster', $cluster['GalaxyCluster']);
+                $this->set('ownPage', ($this->request->params['named']['origin'] ?? '') === 'view');
+                if (!$this->_isRest()) {
+                    $this->layout = false;
+                }
+                $this->render('ajax/galaxy_cluster_restore_confirmation');
+            } else {
+                throw new MethodNotAllowedException(__('This function can only be reached via POST.'));
+            }
         }
     }
 
@@ -701,139 +963,11 @@ class GalaxyClustersController extends AppController
             $this->set('galaxy', $galaxy);
             $this->set('galaxy_id', $galaxy['Galaxy']['id']);
             $this->set('convertedCluster', $convertedCluster);
+            if ($this->request->is('ajax')) {
+                $this->layout = false;
+            }
             $this->render('cluster_export_misp_galaxy');
         }
-    }
-
-    public function viewCyCatRelations($id)
-    {
-        $cluster = $this->GalaxyCluster->fetchIfAuthorized($this->Auth->user(), $id, 'view', true, false);
-        $CyCatRelations = $this->GalaxyCluster->getCyCatRelations($cluster);
-        $this->set('cluster', $cluster);
-        $this->set('CyCatRelations', $CyCatRelations);
-        $this->render('cluster_cycatrelations');
-    }
-
-    public function viewGalaxyMatrix($id)
-    {
-        if (!$this->request->is('ajax')) {
-            throw new MethodNotAllowedException('This function can only be reached via AJAX.');
-        }
-
-        $cluster = $this->GalaxyCluster->fetchGalaxyClusters($this->Auth->user(), array(
-            'conditions' => array('GalaxyCluster.id' => $id)
-        ), $full=false);
-        if (empty($cluster)) {
-            throw new MethodNotAllowedException("Invalid Galaxy Cluster.");
-        }
-        $cluster = $cluster[0];
-        $this->loadModel('Event');
-        $mitreAttackGalaxyId = $this->GalaxyCluster->Galaxy->getMitreAttackGalaxyId();
-        if ($mitreAttackGalaxyId == 0) { // Mitre Att&ck galaxy not found
-            return new CakeResponse(array('body' => '', 'status' => 200, 'type' => 'text'));
-        }
-        $attackPatternTagNames = $this->GalaxyCluster->find('list', array(
-            'conditions' => array('galaxy_id' => $mitreAttackGalaxyId),
-            'fields' => array('tag_name')
-        ));
-
-        $cluster = $cluster['GalaxyCluster'];
-        $tag_name = $cluster['tag_name'];
-
-        // fetch all event ids having the requested cluster
-        $eventIds = $this->Event->EventTag->find('list', array(
-            'contain' => array('Tag'),
-            'conditions' => array(
-                'Tag.name' => $tag_name
-            ),
-            'fields' => array('event_id'),
-            'recursive' => -1
-        ));
-
-        // fetch all attribute ids having the requested cluster
-        $attributes = $this->Event->Attribute->AttributeTag->find('all', array(
-            'contain' => array('Tag'),
-            'conditions' => array(
-                'Tag.name' => $tag_name
-            ),
-            'fields' => array('attribute_id', 'event_id'),
-            'recursive' => -1
-        ));
-        $attributeIds = array();
-        $additional_event_ids = array();
-        foreach ($attributes as $attribute) {
-            $attributeIds[] = $attribute['AttributeTag']['attribute_id'];
-            $additional_event_ids[$attribute['AttributeTag']['event_id']] = $attribute['AttributeTag']['event_id'];
-        }
-        $additional_event_ids = array_keys($additional_event_ids);
-        $eventIds = array_merge($eventIds, $additional_event_ids);
-        unset($attributes);
-        unset($additional_event_ids);
-
-        // fetch all related tags belonging to attack pattern
-        $eventTags = $this->Event->EventTag->find('all', array(
-            'contain' => array('Tag'),
-            'conditions' => array(
-                'event_id' => $eventIds,
-                'Tag.name' => $attackPatternTagNames
-            ),
-            'fields' => array('Tag.name, COUNT(DISTINCT event_id) as tag_count'),
-            'recursive' => -1,
-            'group' => array('Tag.name', 'Tag.id')
-        ));
-
-        // fetch all related tags belonging to attack pattern or belonging to an event having this cluster
-        $attributeTags = $this->Event->Attribute->AttributeTag->find('all', array(
-            'contain' => array('Tag'),
-            'conditions' => array(
-                'OR' => array(
-                    'event_id' => $eventIds,
-                    'attribute_id' => $attributeIds
-                ),
-                'Tag.name' => $attackPatternTagNames
-            ),
-            'fields' => array('Tag.name, COUNT(DISTINCT event_id) as tag_count'),
-            'recursive' => -1,
-            'group' => array('Tag.name', 'Tag.id')
-        ));
-
-        $scores = array();
-        foreach ($attributeTags as $tag) {
-            $tagName = $tag['Tag']['name'];
-            $scores[$tagName] = intval($tag[0]['tag_count']);
-        }
-        foreach ($eventTags as $tag) {
-            $tagName = $tag['Tag']['name'];
-            if (isset($scores[$tagName])) {
-                $scores[$tagName] = $scores[$tagName] + intval($tag[0]['tag_count']);
-            } else {
-                $scores[$tagName] = intval($tag[0]['tag_count']);
-            }
-        }
-
-        $maxScore = count($scores) > 0 ? max(array_values($scores)) : 0;
-        $matrixData = $this->GalaxyCluster->Galaxy->getMatrix($this->Auth->user(), $mitreAttackGalaxyId, $scores);
-        $tabs = $matrixData['tabs'];
-        $matrixTags = $matrixData['matrixTags'];
-        $killChainOrders = $matrixData['killChain'];
-        $instanceUUID = $matrixData['instance-uuid'];
-
-        App::uses('ColourGradientTool', 'Tools');
-        $gradientTool = new ColourGradientTool();
-        $colours = $gradientTool->createGradientFromValues($scores);
-        $this->set('target_type', 'attribute');
-        $this->set('columnOrders', $killChainOrders);
-        $this->set('tabs', $tabs);
-        $this->set('scores', $scores);
-        $this->set('maxScore', $maxScore);
-        if (!empty($colours)) {
-            $this->set('colours', $colours['mapping']);
-            $this->set('interpolation', $colours['interpolation']);
-        }
-        $this->set('pickingMode', false);
-        $this->set('defaultTabName', 'mitre-enterprise-attack');
-        $this->set('removeTrailing', 2);
-        $this->render('cluster_matrix');
     }
 
     /**
@@ -908,12 +1042,45 @@ class GalaxyClustersController extends AppController
     }
 
     /**
+     * The Matrix tab: the techniques the cluster meets on events (observed)
+     * or is linked to by relations (declared), with or without its similar
+     * clusters. GET ?layer=observed|declared&similar=0|1&cap=<n>&galaxy=<id>
+     * &tab=<key>&off=<relation,...>
+     *
+     * @param mixed $id ID or UUID of the cluster
+     */
+    public function viewMatrix($id)
+    {
+        $this->request->allowMethod(['get']);
+        $user = $this->Auth->user();
+        $cluster = $this->GalaxyCluster->fetchIfAuthorized($user, $id, 'view', true, false);
+        $query = $this->request->query;
+        $tool = new ClusterMatrixTool($user, $cluster['GalaxyCluster']);
+        $matrix = $tool->view([
+            'layer' => $query['layer'] ?? null,
+            'similar' => ($query['similar'] ?? '1') !== '0',
+            'cap' => $query['cap'] ?? null,
+            'galaxy' => $query['galaxy'] ?? null,
+            'tab' => isset($query['tab']) && is_string($query['tab']) ? $query['tab'] : null,
+            'off' => isset($query['off']) && is_string($query['off']) ? explode(',', $query['off']) : [],
+        ]);
+        if ($this->_isRest()) {
+            return $this->RestResponse->viewData($matrix, 'json');
+        }
+        $this->set('view', $matrix);
+        $this->layout = false;
+    }
+
+    /**
      * @param  mixed $id ID or UUID of the cluster
      */
     public function viewRelations($id, $includeInbound=1)
     {
         if (!$this->request->is('ajax')) {
             throw new MethodNotAllowedException('This function can only be reached via AJAX.');
+        }
+        if (!$this->_isRest()) {
+            $this->layout = false;
         }
         $cluster = $this->GalaxyCluster->fetchIfAuthorized($this->Auth->user(), $id, 'view', true, true);
         $existingRelations = $this->GalaxyCluster->GalaxyClusterRelation->getExistingRelationships();
@@ -933,7 +1100,7 @@ class GalaxyClustersController extends AppController
                 $relations[] = $targetingCluster;
             }
         }
-        $this->set('passedArgs', json_encode([]));
+        $this->set('passedArgs', JsonTool::encodeForScript([]));
         $this->set('relations', $relations);
         $this->set('tree', $tree);
         $this->set('includeInbound', $includeInbound);
@@ -943,6 +1110,29 @@ class GalaxyClustersController extends AppController
         $this->set('distributionLevels', $distributionLevels);
         $sgs = $this->GalaxyCluster->SharingGroup->fetchAllAuthorised($this->Auth->user(), 'name', 1);
         $this->set('sharingGroups', $sgs);
+    }
+
+    /**
+     * @param  mixed $id ID or UUID of the cluster
+     * @param  string $direction 'inbound' for the relations other clusters hold towards it
+     */
+    public function relatedClusters($id, $direction = 'outbound')
+    {
+        $this->request->allowMethod(['get']);
+        $relations = $this->GalaxyCluster->clusterRelations($this->Auth->user(), $id, $direction === 'inbound');
+        return $this->RestResponse->viewData(['relations' => $relations], 'json');
+    }
+
+    /**
+     * The Pivot Explorer's seed for one cluster.
+     *
+     * @param  mixed $id ID or UUID of the cluster
+     */
+    public function graph($id)
+    {
+        $this->request->allowMethod(['get']);
+        $seed = $this->GalaxyCluster->graphSeed($this->Auth->user(), $id);
+        return $this->RestResponse->viewData($seed, 'json');
     }
 
     /**
@@ -961,5 +1151,112 @@ class GalaxyClustersController extends AppController
         $this->set('includeInbound', $includeInbound);
         $this->set('testtest', 'testtest');
         $this->render('/Elements/GalaxyClusters/view_relation_tree');
+    }
+
+    /**
+     * Lean read-only search across galaxy clusters scoped to a single
+     * Galaxy.type. Built for the event-template user-form's inline
+     * cluster picker (PRD §10.4); paginates client-side via the q
+     * query parameter rather than offset/limit, and returns at most
+     * 50 rows per call so the typeahead stays cheap.
+     *
+     *   GET /galaxy_clusters/search?galaxy_type=tlp&q=amber
+     *
+     * Response: array of {value, label, description, uuid} where
+     * `value` is the canonical tag_name (what the instantiator
+     * stores) and `label` is the human-readable cluster value.
+     */
+    public function search()
+    {
+        $galaxyType = isset($this->request->query['galaxy_type'])
+            ? trim((string)$this->request->query['galaxy_type'])
+            : '';
+        if ($galaxyType === '') {
+            throw new BadRequestException(
+                __('galaxy_type query parameter is required.')
+            );
+        }
+        $q = isset($this->request->query['q'])
+            ? trim((string)$this->request->query['q'])
+            : '';
+
+        $galaxy = $this->GalaxyCluster->Galaxy->find('first', array(
+            'recursive' => -1,
+            'conditions' => array('Galaxy.type' => $galaxyType),
+            'fields' => array('Galaxy.id', 'Galaxy.type', 'Galaxy.name', 'Galaxy.icon'),
+        ));
+        if (empty($galaxy)) {
+            // Unknown galaxy type — empty result rather than 404 so the
+            // typeahead degrades to "no matches" instead of a popup.
+            return $this->RestResponse->viewData(array(), 'json');
+        }
+
+        $aclConditions = $this->GalaxyCluster->buildConditions($this->Auth->user());
+        $conditions = array(
+            'GalaxyCluster.galaxy_id' => $galaxy['Galaxy']['id'],
+            'GalaxyCluster.deleted' => false,
+        );
+        if (!empty($aclConditions)) {
+            $conditions['AND'][] = $aclConditions;
+        }
+        if ($q !== '') {
+            $like = '%' . strtolower($q) . '%';
+            $conditions['AND'][] = array(
+                'OR' => array(
+                    'LOWER(GalaxyCluster.value) LIKE' => $like,
+                    'LOWER(GalaxyCluster.tag_name) LIKE' => $like,
+                    'LOWER(GalaxyCluster.description) LIKE' => $like,
+                ),
+            );
+        }
+
+        $rows = $this->GalaxyCluster->find('all', array(
+            'recursive' => -1,
+            'conditions' => $conditions,
+            'fields' => array(
+                'GalaxyCluster.id',
+                'GalaxyCluster.uuid',
+                'GalaxyCluster.value',
+                'GalaxyCluster.tag_name',
+                'GalaxyCluster.description',
+            ),
+            'order' => array('GalaxyCluster.value' => 'ASC'),
+            'limit' => 50,
+        ));
+
+        App::uses('FontAwesomeHelper', 'View/Helper');
+        $icon = $galaxy['Galaxy']['icon'];
+        $iconClass = empty($icon)
+            ? null
+            : FontAwesomeHelper::findNamespace($icon) . ' fa-' . $icon;
+        $payload = array();
+        foreach ($rows as $row) {
+            $cluster = $row['GalaxyCluster'];
+            $payload[] = array(
+                'value' => $cluster['tag_name'],
+                'label' => $cluster['value'],
+                'description' => isset($cluster['description'])
+                    ? (string)$cluster['description']
+                    : '',
+                'uuid' => $cluster['uuid'],
+                'galaxy' => $galaxy['Galaxy']['name'],
+                'galaxy_id' => (int)$galaxy['Galaxy']['id'],
+                'icon_class' => $iconClass,
+            );
+        }
+        return $this->RestResponse->viewData($payload, 'json');
+    }
+
+    public function queryDescribe()
+    {
+        if (!$this->_isRest()) {
+            throw new MethodNotAllowedException(__('This action is only available via the API.'));
+        }
+        App::uses('ComplexQueryTool', 'Tools');
+        $tool = new ComplexQueryTool($this->GalaxyCluster, ComplexQueryTool::limitsFromConfig(), GalaxyCluster::QUERY_FIELDS);
+        return $this->RestResponse->viewData(
+            $tool->discovery('galaxy_clusters', '/galaxy_clusters/restSearch', GalaxyCluster::REST_SEARCH_ORDER_FIELDS, 'GalaxyCluster'),
+            'json'
+        );
     }
 }

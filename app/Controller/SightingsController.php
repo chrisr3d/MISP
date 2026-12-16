@@ -15,61 +15,54 @@ class SightingsController extends AppController
         'order' => array('Sighting.date_sighting' => 'DESC'),
     );
 
+    public function beforeFilter()
+    {
+        parent::beforeFilter();
+        $this->_csrfTokenHeaderOnly(['add', 'quickAdd', 'quickDelete']);
+    }
+
     // takes an attribute ID or UUID
     public function add($id = false)
     {
         if ($this->request->is('post')) {
             $now = time();
-            $values = false;
-            $timestamp = false;
             $error = false;
-            if ($id === 'stix') {
-                $result = $this->Sighting->handleStixSighting(file_get_contents('php://input'));
-                if ($result['success']) {
-                    $result['data'] = json_decode($result['data'], true);
-                    $timestamp = isset($result['data']['timestamp']) ? strtotime($result['data']['timestamp']) : $now;
-                    $type = '0';
-                    $source = '';
-                    if (isset($result['data']['values'])) {
-                        $values = $result['data']['values'];
-                    } else {
-                        $error = 'No valid values found that could be extracted from the sightings document.';
-                    }
-                } else {
-                    $error = $result['message'];
-                }
+            if (isset($this->request->data['request'])) {
+                $this->request->data = $this->request->data['request'];
+            }
+            if (isset($this->request->data['Sighting'])) {
+                $this->request->data = $this->request->data['Sighting'];
+            }
+            if (!empty($this->request->data['date']) && !empty($this->request->data['time'])) {
+                $timestamp = DateTime::createFromFormat('Y-m-d:H:i:s', $this->request->data['date'] . ':' . $this->request->data['time']);
+                $timestamp = $timestamp->getTimestamp();
             } else {
-                if (isset($this->request->data['request'])) {
-                    $this->request->data = $this->request->data['request'];
+                $timestamp = isset($this->request->data['timestamp']) ? $this->request->data['timestamp'] : $now;
+            }
+            if (isset($this->request->data['value'])) {
+                $this->request->data['values'] = array($this->request->data['value']);
+            }
+            $values = isset($this->request->data['values']) ? $this->request->data['values'] : false;
+            if (!$id && isset($this->request->data['uuid'])) {
+                $id = $this->request->data['uuid'];
+            }
+            if (!$id && isset($this->request->data['id'])) {
+                $id = $this->request->data['id'];
+            }
+            $type = isset($this->request->data['type']) ? $this->request->data['type'] : '0';
+            $source = isset($this->request->data['source']) ? trim($this->request->data['source']) : '';
+            $filters = !empty($this->request->data['filters']) ? $this->request->data['filters'] : false;
+            if (is_string($filters)) {
+                $filters = json_decode($filters, true);
+                if (!is_array($filters)) {
+                    $error = __('The filters must be a JSON object.');
                 }
-                if (isset($this->request->data['Sighting'])) {
-                    $this->request->data = $this->request->data['Sighting'];
-                }
-                if (!empty($this->request->data['date']) && !empty($this->request->data['time'])) {
-                    $timestamp = DateTime::createFromFormat('Y-m-d:H:i:s', $this->request->data['date'] . ':' . $this->request->data['time']);
-                    $timestamp = $timestamp->getTimestamp();
-                } else {
-                    $timestamp = isset($this->request->data['timestamp']) ? $this->request->data['timestamp'] : $now;
-                }
-                if (isset($this->request->data['value'])) {
-                    $this->request->data['values'] = array($this->request->data['value']);
-                }
-                $values = isset($this->request->data['values']) ? $this->request->data['values'] : false;
-                if (!$id && isset($this->request->data['uuid'])) {
-                    $id = $this->request->data['uuid'];
-                }
-                if (!$id && isset($this->request->data['id'])) {
-                    $id = $this->request->data['id'];
-                }
-                $type = isset($this->request->data['type']) ? $this->request->data['type'] : '0';
-                $source = isset($this->request->data['source']) ? trim($this->request->data['source']) : '';
-                $filters = !empty($this->request->data['filters']) ? $this->request->data['filters'] : false;
             }
             if (!$error) {
-                $publish_sighting = !empty(Configure::read('Sightings_enable_realtime_publish'));
+                $publish_sighting = !empty(Configure::read('Plugin.Sightings_enable_realtime_publish'));
                 $result = $this->Sighting->saveSightings($id, $values, $timestamp, $this->Auth->user(), $type, $source, false, $publish_sighting, false, $filters);
             }
-            if (!is_numeric($result)) {
+            if (!$error && !is_numeric($result)) {
                 $error = $result;
             }
             if ($this->request->is('ajax')) {
@@ -138,25 +131,48 @@ class SightingsController extends AppController
 
     public function advanced($id, $context = 'attribute')
     {
+        if ($this->_isRest()) {
+            throw new MethodNotAllowedException(__('The sightings overview is only shown in the web interface.'));
+        }
         if (empty($id)) {
             throw new MethodNotAllowedException('Invalid ' . $context . '.');
         }
         $input_id = $id;
         $id = $this->Sighting->explodeIdList($id);
+        $user = $this->Auth->user();
+        $attributes = [];
+        $events = [];
         if ($context == 'attribute') {
             $this->loadModel('MispAttribute');
-            $attributes = $this->MispAttribute->fetchAttributes($this->Auth->user(), array('conditions' => array('Attribute.id' => $id), 'flatten' => 1));
+            $attributes = $this->MispAttribute->fetchAttributes($user, array('conditions' => array('Attribute.id' => $id), 'flatten' => 1));
             if (empty($attributes)) {
                 throw new MethodNotAllowedException('Invalid attribute.');
             }
         } else {
-            $events = $this->Sighting->Event->fetchEvent($this->Auth->user(), array('eventid' => $id, 'metadata' => true));
+            $events = $this->Sighting->Event->fetchEvent($user, array('eventid' => $id, 'metadata' => true));
             if (empty($events)) {
                 throw new MethodNotAllowedException('Invalid event.');
             }
         }
         $this->set('context', $context);
         $this->set('id', $input_id);
+        // The modal draws its journal, summary and timeline from one list.
+        App::uses('SightingDigestTool', 'Tools');
+        $sightings = $this->Sighting->listSightings($user, $id, $context);
+        $sightedIds = array_unique(Hash::extract($sightings, '{n}.Sighting.attribute_id'));
+        if ($context !== 'attribute' && !empty($sightedIds)) {
+            $this->loadModel('MispAttribute');
+            $attributes = $this->MispAttribute->fetchAttributes($user, [
+                'conditions' => ['Attribute.id' => $sightedIds],
+                'flatten' => 1,
+            ]);
+        }
+        $this->set('attributes', Hash::combine($attributes, '{n}.Attribute.id', '{n}'));
+        $this->set('event', $context === 'attribute' ? ($attributes[0]['Event'] ?? []) : $events[0]['Event']);
+        $this->set('sightings', $sightings);
+        $this->set('summary', SightingDigestTool::summary($sightings, $user['org_id']));
+        $this->set('timeline', SightingDigestTool::timeline($sightings));
+        $this->layout = false;
         $this->render('/Sightings/ajax/advanced');
     }
 

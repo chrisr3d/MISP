@@ -137,6 +137,10 @@
                 "default_category": "Network activity",
                 "to_ids": 1
             },
+            "suricata": {
+                "default_category": "Network activity",
+                "to_ids": 1
+            },
             "bro": {
                 "default_category": "Network activity",
                 "to_ids": 1
@@ -218,6 +222,10 @@
                 "to_ids": 0
             },
             "cpe": {
+                "default_category": "External analysis",
+                "to_ids": 0
+            },
+            "purl": {
                 "default_category": "External analysis",
                 "to_ids": 0
             },
@@ -809,6 +817,7 @@
             "regkey|value",
             "AS",
             "snort",
+            "suricata",
             "bro",
             "zeek",
             "community-id",
@@ -830,6 +839,7 @@
             "cookie",
             "vulnerability",
             "cpe",
+            "purl",
             "weakness",
             "attachment",
             "malware-sample",
@@ -1091,6 +1101,7 @@
                 "hex",
                 "vulnerability",
                 "cpe",
+                "purl",
                 "weakness",
                 "x509-fingerprint-sha1",
                 "x509-fingerprint-md5",
@@ -1240,6 +1251,7 @@
                 "sigma",
                 "vulnerability",
                 "cpe",
+                "purl",
                 "weakness",
                 "attachment",
                 "malware-sample",
@@ -1289,6 +1301,7 @@
                 "http-method",
                 "AS",
                 "snort",
+                "suricata",
                 "pattern-in-file",
                 "filename-pattern",
                 "stix2-pattern",
@@ -1376,6 +1389,7 @@
                 "regkey|value",
                 "AS",
                 "snort",
+                "suricata",
                 "bro",
                 "zeek",
                 "pattern-in-file",
@@ -1384,6 +1398,7 @@
                 "filename-pattern",
                 "vulnerability",
                 "cpe",
+                "purl",
                 "weakness",
                 "attachment",
                 "malware-sample",
@@ -1494,6 +1509,7 @@
                 "integer",
                 "datetime",
                 "cpe",
+                "purl",
                 "port",
                 "float",
                 "hex",

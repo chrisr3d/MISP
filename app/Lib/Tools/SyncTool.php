@@ -1,4 +1,6 @@
 <?php
+App::uses('TmpFileTool', 'Tools');
+
 class SyncTool
 {
     const ALLOWED_CERT_FILE_EXTENSIONS = ['pem', 'crt'];
@@ -15,6 +17,12 @@ class SyncTool
     {
         $params = ['compress' => true];
         if (!empty($server)) {
+            if ($model === 'Server' && isset($server['Server']['url'])) {
+                $error = self::syncUrlError($server['Server']['url']);
+                if ($error !== null) {
+                    throw new InvalidArgumentException($error);
+                }
+            }
             if (!empty($server[$model]['cert_file'])) {
                 $params['ssl_cafile'] = APP . "files" . DS . "certs" . DS . $server[$model]['cert_file'];
             }
@@ -24,7 +32,11 @@ class SyncTool
             if (!empty($server[$model]['self_signed'])) {
                 $params['ssl_allow_self_signed'] = true;
                 $params['ssl_verify_peer_name'] = false;
-                if (!isset($server[$model]['cert_file'])) {
+                // Must mirror the `!empty()` test above that decides whether a CA
+                // is pinned at all: `cert_file` is '' (not null) after a cert is
+                // removed, so `isset()` would leave verification enabled with no
+                // CA to verify against and break the connection.
+                if (empty($server[$model]['cert_file'])) {
                     $params['ssl_verify_peer'] = false;
                 }
             }
@@ -36,12 +48,40 @@ class SyncTool
             }
         }
 
-        return $this->createHttpSocket($params);
+        return $this->withoutCurlRedirects($this->createHttpSocket($params));
+    }
+
+    /**
+     * Remote paths are appended to a sync server URL as text: a query, fragment,
+     * whitespace or control character in it would decide the path requested.
+     * @param mixed $url
+     * @return string|null Why the URL is refused, null if it is fine
+     */
+    public static function syncUrlError($url)
+    {
+        if (!is_string($url) || preg_match('/[?#\x00-\x20\x7f]/', $url)) {
+            return __('A sync server URL cannot contain a query string, a fragment, whitespace or control characters.');
+        }
+        return null;
     }
 
     public function setupHttpSocketFeed()
     {
-        return $this->createHttpSocket(['compress' => true]);
+        return $this->withoutCurlRedirects($this->createHttpSocket(['compress' => true]));
+    }
+
+    /**
+     * libcurl would follow redirects unseen. Sync stays on the configured URL
+     * and feeds vet every hop themselves, so neither lets curl do it.
+     * @param HttpSocketExtended $HttpSocket
+     * @return HttpSocketExtended
+     */
+    private function withoutCurlRedirects($HttpSocket)
+    {
+        if ($HttpSocket instanceof CurlClient) {
+            $HttpSocket->setFollowRedirects(false);
+        }
+        return $HttpSocket;
     }
 
     /**
@@ -98,6 +138,100 @@ class SyncTool
             $HttpSocket->configProxy($proxy['host'], $proxy['port'] ?? 3128, $proxy['method'] ?? null, $proxy['user'] ?? null, $proxy['password'] ?? null);
         }
         return $HttpSocket;
+    }
+
+    /**
+     * @param CakeRequest $request
+     * @return string|null Version of the MISP instance making the request, null for any other client
+     */
+    public static function requesterMispVersion(CakeRequest $request)
+    {
+        // MISP sends its version in the User-Agent since 2.4.133, and in a MISP-version header up to 2.4.148
+        if (preg_match('/^MISP (\d+\.\d+\.\d+)(?: |$)/', (string)$request->header('User-Agent'), $matches)) {
+            return $matches[1];
+        }
+        $header = trim((string)$request->header('MISP-version'));
+        return preg_match('/^\d+\.\d+\.\d+$/', $header) ? $header : null;
+    }
+
+    /**
+     * A MISP older than 3.0 cannot hold analyst data or collection elements
+     * addressed by a value's SHA-256. AppController records the requester.
+     *
+     * @return bool
+     */
+    public static function valueTargetsWithheld()
+    {
+        return self::requesterBelow30();
+    }
+
+    /**
+     * Another instance is not served the saved graphs and relationships an
+     * unpublished collection holds back.
+     *
+     * @return bool Whether a MISP instance is making the request
+     */
+    public static function requesterIsMisp()
+    {
+        return Configure::read('CurrentRequesterMispVersion') !== null;
+    }
+
+    /**
+     * @return bool Whether a MISP older than 3.0 is making the request
+     */
+    public static function requesterBelow30()
+    {
+        $version = Configure::read('CurrentRequesterMispVersion');
+        return $version !== null && version_compare($version, '3.0.0', '<');
+    }
+
+    /**
+     * A MISP older than 3.0 stores text in utf8mb3 columns, which refuse
+     * 4-byte characters (emoji and the like), so they are sent as `?`.
+     * Works on bytes, so it is safe on any input.
+     *
+     * @param string $text
+     * @return string
+     */
+    public static function withoutFourByteChars($text)
+    {
+        if (strpbrk($text, "\xF0\xF1\xF2\xF3\xF4") === false) {
+            return $text;
+        }
+        return preg_replace('/[\xF0-\xF4][\x80-\xBF]{3}/', '?', $text);
+    }
+
+    /**
+     * withoutFourByteChars() for a body too big to hold in memory twice.
+     *
+     * @param TmpFileTool $file Consumed
+     * @return TmpFileTool
+     * @throws Exception
+     */
+    public static function withoutFourByteCharsInFile(TmpFileTool $file)
+    {
+        $shaped = new TmpFileTool();
+        $carry = '';
+        foreach ($file->intoChunks(65536) as $chunk) {
+            $chunk = $carry . $chunk;
+            $carry = '';
+            // A 4-byte character can be split between two chunks
+            $length = strlen($chunk);
+            for ($tail = 1; $tail <= 3 && $tail <= $length; $tail++) {
+                $byte = ord($chunk[$length - $tail]);
+                if ($byte >= 0xF0 && $byte <= 0xF4) {
+                    $carry = substr($chunk, $length - $tail);
+                    $chunk = substr($chunk, 0, $length - $tail);
+                    break;
+                }
+                if ($byte < 0x80 || $byte > 0xBF) {
+                    break;
+                }
+            }
+            $shaped->write(self::withoutFourByteChars($chunk));
+        }
+        $shaped->write($carry);
+        return $shaped;
     }
 
     /**

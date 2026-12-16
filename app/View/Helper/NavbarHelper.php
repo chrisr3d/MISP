@@ -1,10 +1,88 @@
 <?php
 App::uses('AppHelper', 'View/Helper');
 App::uses('Router', 'Routing');
+App::uses('MispTheme', 'Lib/MispTheme');
 
 class NavbarHelper extends AppHelper {
 
     public $helpers = ['Acl', 'UserName', 'Html', 'OrgImg'];
+
+    // Maps controller (lowercased) → menu id.
+    // Use a nested array to override by action: ['default' => id, 'action' => id].
+    private const ACTIVE_MENU_MAP = [
+        // Data points
+        'events'            => ['default' => 'datapoints', 'automation' => 'api', 'export' => 'api'],
+        'attributes'        => 'datapoints',
+        'objects'           => 'datapoints',
+        'values'            => 'datapoints',
+        'shadow_attributes' => 'datapoints',
+        'event_delegations' => 'datapoints',
+        'collections'       => 'datapoints',
+        'event_reports'     => 'datapoints',
+        'eventreporttemplatevariables'     => 'datapoints',
+        'analystdata'       => 'datapoints',
+        'dashboards'        => 'datapoints',
+        // Data models
+        'tags'                     => 'datamodels',
+        'tagcollections'           => 'datamodels',
+        'taxonomies'               => 'datamodels',
+        'galaxies'                 => 'datamodels',
+        'galaxy_clusters'          => 'datamodels',
+        'galaxy_cluster_relations' => 'datamodels',
+        'decayingmodel'            => 'datamodels',
+        'analystprofiles'          => 'datamodels',
+        'objecttemplates'          => 'datamodels',
+        'object_relationships'     => 'datamodels',
+        'event_templates'          => 'datamodels',
+        'warninglists'             => 'datamodels',
+        'noticelists'              => 'datamodels',
+        'regexp'                   => 'datamodels',
+        'correlation_exclusions'   => 'datamodels',
+        // Sync
+        'feeds'                  => 'sync',
+        'sharinggroups'          => 'sync',
+        'sharinggroupblueprints' => 'sync',
+        'communities'            => 'sync',
+        'cerebrates'             => 'sync',
+        'taxiiservers'           => 'sync',
+        'sightingdb'             => 'sync',
+        'servers'                => ['default' => 'sync', 'serversettings' => 'administration', 'eventblockrule' => 'administration', 'ondemandaction' => 'administration', 'updateprogress' => 'administration'],
+        // Administration
+        'organisations'      => 'administration',
+        'roles'              => 'administration',
+        'auth_keys'          => 'administration',
+        'workflows'          => 'administration',
+        'workflowblueprints' => 'administration',
+        'jobs'               => 'administration',
+        'tasks'              => 'administration',
+        'benchmarks'         => 'administration',
+        'eventblocklists'    => 'administration',
+        'orgblocklists'      => 'administration',
+        'sightingblocklists' => 'administration',
+        'correlationrules'   => 'administration',
+        'correlations'       => 'administration',
+        'user_settings'      => 'administration',
+        'users'              => [
+            'default'       => 'account',
+            'admin_default' => 'administration', // any admin_* action (index, view, add, email, edit…)
+            'statistics'    => 'datapoints',
+            'terms'         => 'resources',
+            'registrations' => 'administration',
+            'verifygpg' => 'administration',
+            'verifycertificate' => 'administration',
+        ],
+        // Logs
+        'logs'        => 'logs',
+        'audit_logs'  => 'logs',
+        'access_logs' => 'logs',
+        // API
+        'api' => 'api',
+        // Resources
+        'doc'   => 'resources',
+        'pages' => 'resources',
+        // Bookmarks
+        'bookmarks' => 'bookmarks',
+    ];
 
 
     public function build(array $context = [])
@@ -30,7 +108,11 @@ class NavbarHelper extends AppHelper {
 
         // --- RIGHT ---
         $right = [];
-        $right[] = $this->buildBookmarksMenu($context, $baseurl);
+        $right[] = $this->buildIntelGraphItem($context);
+        $right[] = $this->buildNewsItem($context);
+        $right[] = empty($context['sidePanels']['bookmarks'])
+            ? $this->buildBookmarksMenu($context, $baseurl)
+            : $this->buildBookmarksItem($context);
         $right[] = $this->buildAccountMenu($context, $baseurl);
 
         // Filtering of inaccessible options
@@ -38,8 +120,9 @@ class NavbarHelper extends AppHelper {
         $right = $this->filterMenu($right);
 
         // Highlight the menu of the current page
-        $left = $this->markActive($left, $currentController, $currentAction);
-        $right = $this->markActive($right, $currentController, $currentAction);
+        $activeMenuId = $this->resolveActiveMenu($currentController, $currentAction);
+        $left = $this->markActive($left, $activeMenuId);
+        $right = $this->markActive($right, $activeMenuId);
 
         return compact('left', 'right');
     }
@@ -52,67 +135,37 @@ class NavbarHelper extends AppHelper {
             [
                 'type' => 'group',
                 'label' => __('Events'),
-                'icon' => 'fas fa-clipboard-list',
-                'children' => [
-                    [
-                        'label' => __('Add'),
-                        'url' => $baseurl . '/events/add',
-                        'controller' => 'events',
-                        'action' => 'add',
-                        'requirement' => $this->Acl->canAccess('events', 'add'),
-                        'icon' => 'fas fa-plus'
-                    ],
-                    [
-                        'label' => __('Index'),
-                        'url' => $baseurl . '/events/index',
-                        'controller' => 'events',
-                        'action' => 'index',
-                        'icon' => 'fas fa-list'
-                    ],
-                ]
+                'url' => $baseurl . '/events/index',
+                'controller' => 'events',
+                'action' => 'index',
+                'icon' => 'misp-icon misp-icon-event misp-simple',
             ],
-            // To implement later, when the object view will be ready
-            /* [
+            [
                 'type' => 'group',
                 'label' => __('Objects'),
+                'url' => $baseurl . '/objects/index',
+                'controller' => 'objects',
+                'action' => 'index',
                 'icon' => 'fas fa-cubes',
-                'children' => [
-                    [
-                        'label' => __('Search'),
-                        'url' => $baseurl . '/objects/search',
-                        'controller' => 'objects',
-                        'action' => 'seatch',
-                        'icon' => 'fas fa-search'
-                    ],
-                    [
-                        'label' => __('Index'),
-                        'url' => $baseurl . '/objects/index',
-                        'controller' => 'objects',
-                        'action' => 'index',
-                        'icon' => 'fas fa-list'
-                    ]
-                ]
-            ], */
+            ],
             [
                 'type' => 'group',
                 'label' => __('Attributes'),
-                'icon' => 'fas fa-inbox',
-                'children' => [
-                    [
-                        'label' => __('Search'),
-                        'url' => $baseurl . '/attributes/search',
-                        'controller' => 'attributes',
-                        'action' => 'search',
-                        'icon' => 'fas fa-search'
-                    ],
-                    [
-                        'label' => __('Index'),
-                        'url' => $baseurl . '/attributes/index',
-                        'controller' => 'attributes',
-                        'action' => 'index',
-                        'icon' => 'fas fa-list'
-                    ]
-                ]
+                'url' => $baseurl . '/attributes/index',
+                'controller' => 'attributes',
+                'action' => 'index',
+                'icon' => 'misp-icon misp-icon-attribute misp-simple',
+            ],
+            [
+                // The entry names the feature and points at the way in:
+                // the profile's subject is a value the reader supplies,
+                // so there is nothing to link but the resolver.
+                'type' => 'group',
+                'label' => __('Value Intelligence'),
+                'url' => $baseurl . '/values/index',
+                'controller' => 'values',
+                'action' => 'index',
+                'icon' => 'misp-icon misp-icon-value-intelligence misp-simple',
             ],
             ['divider' => true],
             [
@@ -126,10 +179,23 @@ class NavbarHelper extends AppHelper {
             [
                 'type' => 'group',
                 'label' => __('Event Reports'),
-                'url' => $baseurl . '/reports/index',
-                'controller' => 'reports',
-                'action' => 'index',
-                'icon' => 'fas fa-file-alt',
+                'icon' => 'misp-icon misp-icon-report misp-simple',
+                'children' => [
+                    [
+                        'label' => __('Index'),
+                        'url' => $baseurl . '/event_reports/index',
+                        'controller' => 'event_reports',
+                        'action' => 'index',
+                        'icon' => 'fas fa-list'
+                    ],
+                    [
+                        'label' => __('Template Variables'),
+                        'url' => $baseurl . '/EventReportTemplateVariables/index',
+                        'controller' => 'EventReportTemplateVariables',
+                        'action' => 'index',
+                        'icon' => 'fas fa-scroll'
+                    ]
+                ]
             ],
             [
                 'type' => 'group',
@@ -146,24 +212,24 @@ class NavbarHelper extends AppHelper {
                 'icon' => 'fas fa-comment-dots',
                 'children' => [
                     [
-                        'label' => __('View'),
-                        'url' => $baseurl . '/proposals/index',
-                        'controller' => 'proposals',
+                        'label' => __('Index'),
+                        'url' => $baseurl . '/shadow_attributes/index',
+                        'controller' => 'shadow_attributes',
                         'action' => 'index',
-                        'icon' => 'fas fa-eye'
+                        'icon' => 'fas fa-list'
                     ],
                     [
                         'label' => __('Events with Proposals'),
-                        'url' => $baseurl . '/proposals/search',
-                        'controller' => 'proposals',
-                        'action' => 'search',
-                        'icon' => 'fas fa-clipboard-question'
+                        'url' => $baseurl . '/events/proposalEventIndex',
+                        'controller' => 'events',
+                        'action' => 'proposalEventIndex',
+                        'icon' => 'misp-icon misp-icon-event misp-simple'
                     ],
                     [
                         'label' => __('Delegation Requests'),
-                        'url' => $baseurl . '/proposals/delegationRequests',
-                        'controller' => 'proposals',
-                        'action' => 'delegationRequests',
+                        'url' => $baseurl . '/event_delegations/index',
+                        'controller' => 'event_delegations',
+                        'action' => 'index',
                         'requirement' => $this->Acl->canAccess('event_delegations', 'index'),
                         'icon' => 'fas fa-handshake'
                     ]
@@ -184,12 +250,13 @@ class NavbarHelper extends AppHelper {
                 'url' => $baseurl . '/users/statistics',
                 'controller' => 'users',
                 'action' => 'statistics',
-                'icon' => 'fas fa-pie-chart',
-            ]
+                'icon' => 'fas fa-chart-pie',
+            ],
         ];
 
         return [
             'type' => 'root',
+            'id'   => 'datapoints',
             'label' => __('Data points'),
             'icon' => 'fas fa-clipboard-list',
             'children' => $eventsChildren
@@ -203,22 +270,21 @@ class NavbarHelper extends AppHelper {
             [
                 'type' => 'group',
                 'label' => __('Tags & Taxonomies'),
-                'icon' => 'fas fa-tags',
+                'icon' => 'misp-icon misp-icon-tag misp-simple',
                 'children' => [
                     [
-                        'label' => __('Add Tag'),
-                        'url' => $baseurl . '/tags/add',
-                        'controller' => 'tags',
-                        'action' => 'add',
-                        'requirement' => $this->Acl->canAccess('tags', 'add'),
-                        'icon' => 'fas fa-plus'
+                        'label' => __('List Taxonomies'),
+                        'url' => $baseurl . '/taxonomies/index',
+                        'controller' => 'taxonomies',
+                        'action' => 'index',
+                        'icon' => 'misp-icon misp-icon-taxonomy misp-simple'
                     ],
                     [
                         'label' => __('List Tags'),
                         'url' => $baseurl . '/tags/index',
                         'controller' => 'tags',
                         'action' => 'index',
-                        'icon' => 'fas fa-tag'
+                        'icon' => 'misp-icon misp-icon-tag misp-simple'
                     ],
                     [
                         'label' => __('List Tag Collections'),
@@ -226,32 +292,25 @@ class NavbarHelper extends AppHelper {
                         'controller' => 'tagCollections',
                         'action' => 'index',
                         'icon' => 'fas fa-tags'
-                    ],
-                    [
-                        'label' => __('List Taxonomies'),
-                        'url' => $baseurl . '/taxonomies/index',
-                        'controller' => 'taxonomies',
-                        'action' => 'index',
-                        'icon' => 'fas fa-sitemap'
                     ]
                 ]
             ],
             [
                 'type' => 'group',
                 'label' => __('Galaxies'),
-                'icon' => 'fab fa-galactic-republic',
+                'icon' => 'misp-icon misp-icon-galaxy misp-simple',
                 'children' => [
                     [
                         'label' => __('List Galaxies'),
                         'url' => $baseurl . '/galaxies/index',
                         'controller' => 'galaxies',
                         'action' => 'index',
-                        'icon' => 'fab fa-galactic-republic'
+                        'icon' => 'misp-icon misp-icon-galaxy misp-simple'
                     ],
                     [
                         'label' => __('List Galaxy Relationships'),
-                        'url' => $baseurl . '/galaxyRelationships/index',
-                        'controller' => 'galaxyRelationships',
+                        'url' => $baseurl . '/galaxy_cluster_relations/index',
+                        'controller' => 'galaxy_cluster_relations',
                         'action' => 'index',
                         'icon' => 'fas fa-project-diagram'
                     ]
@@ -261,23 +320,34 @@ class NavbarHelper extends AppHelper {
             [
                 'type' => 'group',
                 'label' => __('Decaying Models'),
+                'url' => $baseurl . '/decayingModel/index',
+                'controller' => 'decayingModel',
+                'action' => 'index',
                 'icon' => 'fas fa-hourglass-half',
-                'children' => [
-                    [
-                        'label' => __('Decaying Models Tools'),
-                        'url' => $baseurl . '/decayingModel/decayingTool',
-                        'controller' => 'decayingModel',
-                        'action' => 'decayingTool',
-                        'icon' => 'fas fa-toolbox'
-                    ],
-                    [
-                        'label' => __('List Decaying Models'),
-                        'url' => $baseurl . '/decayingModel/index',
-                        'controller' => 'decayingModel',
-                        'action' => 'index',
-                        'icon' => 'fas fa-list'
-                    ]
-                ]
+                //'children' => [
+                    // [
+                    //     'label' => __('Index'),
+                    //     'url' => $baseurl . '/decayingModel/index',
+                    //     'controller' => 'decayingModel',
+                    //     'action' => 'index',
+                    //     'icon' => 'fas fa-list'
+                    // ],
+                    // [
+                    //     'label' => __('Decaying Models Tool'),
+                    //     'url' => $baseurl . '/decayingModel/decayingTool',
+                    //     'controller' => 'decayingModel',
+                    //     'action' => 'decayingTool',
+                    //     'icon' => 'fas fa-toolbox'
+                    // ]
+                //]
+            ],
+            [
+                'type' => 'group',
+                'label' => __('Analyst Profiles'),
+                'url' => $baseurl . '/analystProfiles/index',
+                'controller' => 'analystProfiles',
+                'action' => 'index',
+                'icon' => 'fas fa-magnifying-glass-chart'
             ],
             ['divider' => true],
             [
@@ -286,19 +356,35 @@ class NavbarHelper extends AppHelper {
                 'icon' => 'fas fa-file-code',
                 'children' => [
                     [
-                        'label' => __('List Templates'),
-                        'url' => $baseurl . '/templates/index',
-                        'controller' => 'templates',
+                        'label' => __('List Event Templates'),
+                        'url' => $baseurl . '/event_templates/index',
+                        'controller' => 'event_templates',
                         'action' => 'index',
-                        'icon' => 'fas fa-file-code'
+                        'requirement' => $this->Acl->canAccess('eventTemplates', 'index'),
+                        'icon' => 'misp-icon misp-icon-event misp-simple'
                     ],
                     [
                         'label' => __('List Object Templates'),
                         'url' => $baseurl . '/objectTemplates/index',
                         'controller' => 'objectTemplates',
-                        'action' => 'templex',
+                        'action' => 'index',
+                        'icon' => 'misp-icon misp-icon-object misp-simple'
+                    ],
+                    [
+                        'label' => __('List Object Relationships'),
+                        'url' => $baseurl . '/object_relationships/index',
+                        'controller' => 'object_relationships',
+                        'action' => 'index',
                         'icon' => 'fas fa-cubes'
-                    ]
+                    ],
+                    // [
+                    //     'label' => __('Add Event Template'),
+                    //     'url' => $baseurl . '/event_templates/add',
+                    //     'controller' => 'event_templates',
+                    //     'action' => 'add',
+                    //     'requirement' => $this->Acl->canAccess('eventTemplates', 'add'),
+                    //     'icon' => 'fas fa-plus'
+                    // ]
                 ]
             ],
             ['divider' => true],
@@ -338,22 +424,6 @@ class NavbarHelper extends AppHelper {
                         'icon' => 'fas fa-code'
                     ],
                     [
-                        'label' => __('Signature Allowedlist'),
-                        'url' => $baseurl . '/admin/allowedlists/index',
-                        'controller' => 'allowedlists',
-                        'action' => 'index',
-                        'requirement' => $isAclRegexp,
-                        'icon' => 'fas fa-check-circle'
-                    ],
-                    [
-                        'label' => __('Signature Allowedlist'),
-                        'url' => $baseurl . '/allowedlists/index',
-                        'controller' => 'allowedlists',
-                        'action' => 'index',
-                        'requirement' => !$isAclRegexp,
-                        'icon' => 'fas fa-check-circle'
-                    ],
-                    [
                         'label' => __('Correlation Exclusions'),
                         'url' => $baseurl . '/correlation_exclusions/index',
                         'controller' => 'correlation_exclusions',
@@ -367,6 +437,7 @@ class NavbarHelper extends AppHelper {
 
         return [
             'type' => 'root',
+            'id'   => 'datamodels',
             'label' => __('Data models'),
             'icon' => 'fas fa-database',
             'children' => $dataChildren
@@ -384,14 +455,6 @@ class NavbarHelper extends AppHelper {
                 'label' => __('Servers & Feeds'),
                 'icon' => 'fas fa-server',
                 'children' => [
-                    [
-                        'label' => __('Create Sync Config'),
-                        'url' => $baseurl . '/syncConfigs/add',
-                        'controller' => 'syncConfigs',
-                        'action' => 'add',
-                        'requirement' => $isAclSync && !$isSiteAdmin,
-                        'icon' => 'fas fa-rotate'
-                    ],
                     [
                         'label' => __('Remote Servers'),
                         'url' => $baseurl . '/servers/index',
@@ -413,37 +476,37 @@ class NavbarHelper extends AppHelper {
             [
                 'type' => 'group',
                 'label' => __('Sharing Groups'),
-                'icon' => 'fas fa-users-rays',
+                'icon' => 'misp-icon misp-icon-sharing-group misp-simple',
                 'children' => [
-                    [
-                        'label' => __('Add Sharing Group'),
-                        'url' => $baseurl . '/sharingGroups/add',
-                        'controller' => 'sharingGroups',
-                        'action' => 'add',
-                        'requirement' => $this->Acl->canAccess('sharing_groups', 'add'),
-                        'icon' => 'fas fa-plus'
-                    ],
+                    // [
+                    //     'label' => __('Add Sharing Group'),
+                    //     'url' => $baseurl . '/SharingGroups/add',
+                    //     'controller' => 'SharingGroups',
+                    //     'action' => 'add',
+                    //     'requirement' => $this->Acl->canAccess('SharingGroups', 'add'),
+                    //     'icon' => 'fas fa-plus'
+                    // ],
                     [
                         'label' => __('List Sharing Groups'),
-                        'url' => $baseurl . '/sharingGroups/index',
-                        'controller' => 'sharingGroups',
+                        'url' => $baseurl . '/SharingGroups/index',
+                        'controller' => 'SharingGroups',
                         'action' => 'index',
                         'icon' => 'fas fa-list'
                     ],
-                    [
-                        'label' => __('Add Sharing Group Blueprint'),
-                        'url' => $baseurl . '/sharingGroupBlueprints/add',
-                        'controller' => 'sharingGroupBlueprints',
-                        'action' => 'add',
-                        'requirement' => $this->Acl->canAccess('sharing_group_blueprints', 'index'),
-                        'icon' => 'fas fa-plus'
-                    ],
+                    // [
+                    //     'label' => __('Add Sharing Group Blueprint'),
+                    //     'url' => $baseurl . '/SharingGroupBlueprints/add',
+                    //     'controller' => 'SharingGroupBlueprints',
+                    //     'action' => 'add',
+                    //     'requirement' => $this->Acl->canAccess('SharingGroupBlueprints', 'index'),
+                    //     'icon' => 'fas fa-plus'
+                    // ],
                     [
                         'label' => __('List Sharing Group Blueprints'),
-                        'url' => $baseurl . '/sharingGroupBlueprints/index',
-                        'controller' => 'sharingGroupBlueprints',
+                        'url' => $baseurl . '/SharingGroupBlueprints/index',
+                        'controller' => 'SharingGroupBlueprints',
                         'action' => 'index',
-                        'requirement' => $this->Acl->canAccess('sharing_group_blueprints', 'add'),
+                        'requirement' => $this->Acl->canAccess('SharingGroupBlueprints', 'add'),
                         'icon' => 'fas fa-drafting-compass'
                     ]
                 ]
@@ -451,11 +514,12 @@ class NavbarHelper extends AppHelper {
             ['divider' => true],
             [
                 'type' => 'group',
+                'id' => 'integrations',
                 'label' => __('Integrations'),
                 'icon' => 'fas fa-plug',
                 'children' => [
                     [
-                        'label' => __('Comunities'),
+                        'label' => __('Communities'),
                         'url' => $baseurl . '/communities/index',
                         'controller' => 'communities',
                         'action' => 'index',
@@ -468,12 +532,12 @@ class NavbarHelper extends AppHelper {
                         'controller' => 'cerebrates',
                         'action' => 'index',
                         'requirement' => $this->Acl->canAccess('cerebrates', 'index'),
-                        'icon' => 'fas fa-network-wired'
+                        'icon' => 'fas fa-brain'
                     ],
                     [
                         'label' => __('TAXII Servers'),
-                        'url' => $baseurl . '/TaxiiServers/index',
-                        'controller' => 'TaxiiServers',
+                        'url' => $baseurl . '/taxiiServers/index',
+                        'controller' => 'taxiiServers',
                         'action' => 'index',
                         'requirement' => $this->Acl->canAccess('taxiiServers', 'index'),
                         'icon' => 'fas fa-cloud'
@@ -484,22 +548,23 @@ class NavbarHelper extends AppHelper {
                         'controller' => 'sightingdb',
                         'action' => 'index',
                         'requirement' => $this->Acl->canAccess('sightingdb', 'index'),
-                        'icon' => 'fas fa-eye'
+                        'icon' => 'misp-icon misp-icon-sighting misp-simple'
                     ]
                 ]
             ],
             [
                 'type' => 'group',
                 'label' => __('Event ID Translator'),
-                'url' => $baseurl . '/eventIdTranslator/index',
-                'controller' => 'eventIdTranslator',
-                'action' => 'index',
+                'url' => $baseurl . '/servers/idTranslator',
+                'controller' => 'servers',
+                'action' => 'idTranslator',
                 'icon' => 'fas fa-exchange-alt',
             ]
         ];
 
         return [
             'type' => 'root',
+            'id'   => 'sync',
             'label' => __('Sync'),
             'requirement' =>  $isAclSync || $isAdmin || $hostOrgUser,
             'icon' => 'fas fa-rotate',
@@ -519,6 +584,7 @@ class NavbarHelper extends AppHelper {
                 'url' => $baseurl . '/servers/serverSettings',
                 'controller' => 'servers',
                 'action' => 'serverSettings',
+                'requirement' => $this->Acl->canAccess('servers', 'serverSettings'),
                 'icon' => 'fas fa-gears',
             ],
             ['divider' => true],
@@ -527,29 +593,29 @@ class NavbarHelper extends AppHelper {
                 'label' => __('Users & Orgs'),
                 'icon' => 'fas fa-building-user',
                 'children' => [
-                    [
-                        'label' => __('Add User'),
-                        'url' => $baseurl . '/admin/users/add',
-                        'controller' => 'users',
-                        'action' => 'add',
-                        'requirement' => $this->Acl->canAccess('users', 'admin_add'),
-                        'icon' => 'fas fa-plus'
-                    ],
+                    // [
+                    //     'label' => __('Add User'),
+                    //     'url' => $baseurl . '/admin/users/add',
+                    //     'controller' => 'users',
+                    //     'action' => 'add',
+                    //     'requirement' => $this->Acl->canAccess('users', 'admin_add'),
+                    //     'icon' => 'fas fa-plus'
+                    // ],
                     [
                         'label' => __('List Users'),
                         'url' => $baseurl . '/admin/users/index',
                         'controller' => 'users',
                         'action' => 'index',
                         'requirement' => $isAdmin,
-                        'icon' => 'fas fa-users-between-lines'
+                        'icon' => 'misp-icon misp-icon-user2 misp-simple'
                     ],
                     [
-                        'label' => __('Contact User'),
-                        'url' => $baseurl . '/admin/users/mail',
-                        'controller' => 'users',
-                        'action' => 'mail',
+                        'label' => __('User Settings'),
+                        'url' => $baseurl . '/user_settings/index',
+                        'controller' => 'user_settings',
+                        'action' => 'index',
                         'requirement' => $isAdmin,
-                        'icon' => 'fas fa-envelope'
+                        'icon' => 'fas fa-sliders'
                     ],
                     [
                         'label' => __('List Organisations'),
@@ -557,7 +623,7 @@ class NavbarHelper extends AppHelper {
                         'controller' => 'organisations',
                         'action' => 'index',
                         'requirement' => $this->Acl->canAccess('organisations', 'index'),
-                        'icon' => 'fas fa-building'
+                        'icon' => 'misp-icon misp-icon-organisation misp-simple'
                     ]
                 ]
             ],
@@ -592,9 +658,9 @@ class NavbarHelper extends AppHelper {
                 'children' => [
                     [
                         'label' => __('Workflow'),
-                        'url' => $baseurl . '/workflows/triggers',
+                        'url' => $baseurl . '/workflows/index',
                         'controller' => 'workflows',
-                        'action' => 'triggers',
+                        'action' => 'index',
                         'requirement' => $isSiteAdmin,
                         'icon' => 'fas fa-project-diagram'
                     ],
@@ -627,11 +693,12 @@ class NavbarHelper extends AppHelper {
             ['divider' => true],
             [
                 'type' => 'group',
+                'id' => 'blocklisting',
                 'label' => __('Blocklisting'),
                 'icon' => 'fas fa-ban',
                 'children' => [
                     [
-                        'label' => __('Blocklist Event'),
+                        'label' => __('Blocklisted events'),
                         'url' => $baseurl . '/eventBlocklists',
                         'controller' => 'eventBlocklists',
                         'action' => '',
@@ -639,7 +706,7 @@ class NavbarHelper extends AppHelper {
                         'icon' => 'fas fa-file-circle-exclamation'
                     ],
                     [
-                        'label' => __('Blocklists Organisations'),
+                        'label' => __('Blocklisted organisations'),
                         'url' => $baseurl . '/orgBlocklists',
                         'controller' => 'orgBlocklists',
                         'action' => '',
@@ -647,7 +714,7 @@ class NavbarHelper extends AppHelper {
                         'icon' => 'fas fa-building-circle-exclamation'
                     ],
                     [
-                        'label' => __('Blocklists Sightings'),
+                        'label' => __('Blocklisted sightings'),
                         'url' => $baseurl . '/sightingBlocklists',
                         'controller' => 'sightingBlocklists',
                         'action' => '',
@@ -658,19 +725,20 @@ class NavbarHelper extends AppHelper {
             ],
             [
                 'type' => 'group',
+                'id' => 'correlations',
                 'label' => __('Correlations'),
                 'icon' => 'fas fa-circle-nodes',
                 'children' => [
                     [
                         'label' => __('Top correlations'),
-                        'url' => $baseurl . '/workflows/triggers',
-                        'controller' => 'workflows',
-                        'action' => 'triggers',
+                        'url' => $baseurl . '/correlations/top',
+                        'controller' => 'correlations',
+                        'action' => 'top',
                         'requirement' => $isSiteAdmin,
                         'icon' => 'fas fa-ranking-star'
                     ],
                     [
-                        'label' => __('Correlations rules'),
+                        'label' => __('Correlation rules'),
                         'url' => $baseurl . '/correlationRules/index',
                         'controller' => 'correlationRules',
                         'action' => 'index',
@@ -686,33 +754,11 @@ class NavbarHelper extends AppHelper {
                         'icon' => 'fas fa-hexagon-nodes-bolt'
                     ]
                 ]
-            ],
-            [
-                'type' => 'group',
-                'label' => __('Settings'),
-                'icon' => 'fas fa-sliders',
-                'children' => [
-                    [
-                        'label' => __('Set User Settings'),
-                        'url' => $baseurl . '/user_settings/setSetting',
-                        'controller' => 'user_settings',
-                        'action' => 'setSetting',
-                        'requirement' => $isAdmin,
-                        'icon' => 'fas fa-gear'
-                    ],
-                    [
-                        'label' => __('List User Settings'),
-                        'url' => $baseurl . '/user_settings/index',
-                        'controller' => 'user_settings',
-                        'action' => 'index',
-                        'requirement' => $isAdmin,
-                        'icon' => 'fas fa-users-gear'
-                    ]
-                ]
             ]
         ];
         return [
             'type' => 'root',
+            'id'   => 'administration',
             'label' => __('Administration'),
             'icon' => 'fas fa-tools',
             'requirement' => $isAdmin,
@@ -753,20 +799,11 @@ class NavbarHelper extends AppHelper {
                 'action' => 'index',
                 'requirement' => $isSiteAdmin,
                 'icon' => 'fas fa-file-pen',
-            ],
-            ['divider' => true, 'requirement' => $this->Acl->canAccess('logs', 'search')],
-            [
-                'type' => 'group',
-                'label' => __('Search logs'),
-                'url' => $baseurl . '/admin/logs/search',
-                'controller' => 'logs',
-                'action' => 'index',
-                'requirement' => $this->Acl->canAccess('logs', 'search'),
-                'icon' => 'fas fa-search',
             ]
         ];
         return [
                 'type' => 'root',
+                'id'   => 'logs',
                 'label' => __('Logs'),
                 'requirement' => $isAclAudit,
                 'icon' => 'fas fa-history',
@@ -796,6 +833,15 @@ class NavbarHelper extends AppHelper {
                 'requirement' => $this->Acl->canAccess('api', 'rest'),
                 'icon' => 'fas fa-terminal',
             ],
+            [
+                'type' => 'group',
+                'label' => __('MispQL Console'),
+                'url' => $baseurl . '/mispql',
+                'controller' => 'mispql',
+                'action' => 'index',
+                'requirement' => $this->Acl->canAccess('mispql', 'index'),
+                'icon' => 'fas fa-magnifying-glass-chart',
+            ],
             ['divider' => true, 'requirement' => $this->Acl->canAccess('events', 'automation')],
             [
                 'type' => 'group',
@@ -806,18 +852,11 @@ class NavbarHelper extends AppHelper {
                 'requirement' => $this->Acl->canAccess('events', 'automation'),
                 'icon' => 'fas fa-robot',
             ],
-            [
-                'type' => 'group',
-                'label' => __('Export'),
-                'url' => $baseurl . '/events/export',
-                'controller' => 'events',
-                'action' => 'export',
-                'icon' => 'fas fa-file-export',
-            ]
         ];
 
         return [
                 'type' => 'root',
+                'id'   => 'api',
                 'label' => __('API'),
                 'icon' => 'fas fa-code',
                 'children' => $automationChildren
@@ -828,87 +867,111 @@ class NavbarHelper extends AppHelper {
     {
         extract($context);
 
+        $smimeCertificate = (string)Configure::read('SMIME.cert_public_sign');
         $resourcesChildren = [
             [
-                'type' => 'group',
-                'label' => __('News'),
-                'url' => $baseurl . '/news',
-                'controller' => 'news',
-                'action' => '',
-                'icon' => 'fas fa-newspaper',
+                'label' => __('User Guide'),
+                'url' => 'https://www.circl.lu/doc/misp/',
+                'icon' => 'fas fa-address-book'
+            ],
+            [
+                'label' => __('Categories & Types'),
+                'url' => $baseurl . '/pages/display/doc/categories_and_types',
+                'controller' => 'doc',
+                'action' => 'categories_and_types',
+                'icon' => 'fas fa-table-list'
+            ],
+            [
+                'label' => __('Terms & Conditions'),
+                'url' => $baseurl . '/users/terms',
+                'controller' => 'users',
+                'action' => 'terms',
+                'icon' => 'fas fa-file-contract'
             ],
             ['divider' => true],
             [
-                'type' => 'group',
-                'label' => __('Documentation'),
-                'icon' => 'fas fa-book',
-                'children' => [
-                    [
-                        'label' => __('User Guide'),
-                        'url' => 'https://www.circl.lu/doc/misp/',
-                        'icon' => 'fas fa-address-book'
-                    ],
-                    [
-                        'label' => __('Categories & Types'),
-                        'url' => $baseurl . '/pages/display/doc/categories_and_types',
-                        'controller' => 'doc',
-                        'action' => 'categories_and_types',
-                        'icon' => 'fas fa-table-list'
-                    ],
-                    [
-                        'label' => __('Terms & Conditions'),
-                        'url' => $baseurl . '/users/terms',
-                        'controller' => 'users',
-                        'action' => 'terms',
-                        'icon' => 'fas fa-gavel'
-                    ]
-                ]
+                'label' => __('Server PGP public key'),
+                'url' => Configure::read('MISP.download_gpg_from_homedir')
+                    ? $baseurl . '/users/getGpgPublicKey'
+                    : $baseurl . '/gpg.asc',
+                'icon' => 'fas fa-key',
+                'requirement' => Configure::read('MISP.download_gpg_from_homedir')
+                    || is_file(WWW_ROOT . 'gpg.asc'),
             ],
             [
-                'type' => 'group',
-                'label' => __('Themes'),
-                'icon' => 'fas fa-palette',
-                'children' => $this->buildThemesMenu($context)
-            ]
+                'label' => __('Server S/MIME certificate'),
+                'url' => $baseurl . '/users/getSmimeCertificate',
+                'icon' => 'fas fa-certificate',
+                'requirement' => Configure::read('SMIME.enabled')
+                    && is_file($smimeCertificate)
+                    && is_readable($smimeCertificate),
+            ],
         ];
         return [
                 'type' => 'root',
+                'id'   => 'resources',
                 'label' => __('Resources'),
                 'icon' => 'fas fa-circle-info',
                 'children' => $resourcesChildren
         ];
     }
 
-    private function buildThemesMenu(array $context)
+    /**
+     * The News button, which opens the news panel, on the pages the controller
+     * gives side panels (AppController::beforeRender sets `sidePanels`).
+     */
+    private function buildNewsItem(array $context)
     {
-        extract($context);
+        $unread = (int)($context['sidePanels']['news']['unread'] ?? 0);
+        return [
+            'type' => 'panel',
+            'panel' => 'nw-so',
+            'id' => 'news',
+            'requirement' => !empty($context['sidePanels']['news']),
+            'label' => __('News'),
+            'count' => $unread ?: null,
+            'lit' => $unread > 0,
+            'title' => $unread
+                ? __n('News: %s unread', 'News: %s unread', $unread, $unread)
+                : __('News'),
+            'icon' => 'fas fa-newspaper',
+        ];
+    }
 
-        $themes = $context['themes'] ?? [];
-        $theme = $context['theme'] ?? null;
-        $themesEnabled = $context['themesEnabled'] ?? false;
+    private function buildBookmarksItem(array $context)
+    {
+        $page = $context['sidePanels']['bookmarks'];
+        return [
+            'type' => 'panel',
+            'panel' => 'bm-so',
+            'id' => 'bookmarks',
+            'label' => __('Bookmarks'),
+            'count' => null,
+            'lit' => !empty($page['lit']),
+            'home' => !empty($page['home']),
+            'title' => __('Bookmarks'),
+            'icon' => 'fas fa-star',
+        ];
+    }
 
-        $items = [];
-
-        if (!$themesEnabled) {
-            $items[] = [
-                'type' => 'message',
-                'label' => __('Themes are not yet enabled.'),
-                'description' => __('Contact your MISP administrator to set MISP.enable_themes to 1.')
-            ];
-        }
-
-        foreach ($themes as $tObj) {
-
-            $items[] = [
-                'type' => 'theme',
-                'label' => $tObj->label,
-                'theme' => $tObj->name,
-                'description' => $tObj->description ?? '',
-                'on' => $theme === $tObj->name
-            ];
-        }
-
-        return $items;
+    /**
+     * The workspace "Add to workspace" feeds, when the controller says this
+     * user may have one (AppController::beforeRender sets `intelGraph`).
+     */
+    private function buildIntelGraphItem(array $context)
+    {
+        $collection = $context['intelGraph']['active']['Collection'] ?? null;
+        return [
+            'type' => 'intelGraph',
+            'id' => 'intel-graph',
+            'requirement' => !empty($context['intelGraph']),
+            'label' => $collection ? $collection['name'] : __('No workspace'),
+            'count' => $collection ? (int)$collection['element_count'] : null,
+            'shared' => $collection && !empty($collection['distribution']),
+            'pending' => $collection && !empty($collection['withheld']),
+            'title' => $collection ? __('Workspace: %s (collection)', $collection['name']) : __('No workspace'),
+            'icon' => 'misp-icon misp-icon-analyst-graph misp-simple',
+        ];
     }
 
     private function buildBookmarksMenu(array $context, $baseurl)
@@ -927,20 +990,19 @@ class NavbarHelper extends AppHelper {
             $bookmarksChildren[] = ['divider' => true];
         }
 
-        //TO DO
         $bookmarksChildren[] = [
+            'type' => 'setHomepage',
             'label' => __('Set this page as homepage'),
-            'url' => '',
             'icon' => 'fas fa-home'
         ];
 
-        $bookmarksChildren[] = [
-            'label' => __('Add Bookmark'),
-            'url' => $baseurl . '/bookmarks/add',
-            'controller' => 'bookmarks',
-            'action' => 'add',
-            'icon' => 'fas fa-plus'
-        ];
+        // $bookmarksChildren[] = [
+        //     'label' => __('Add Bookmark'),
+        //     'url' => $baseurl . '/bookmarks/add',
+        //     'controller' => 'bookmarks',
+        //     'action' => 'add',
+        //     'icon' => 'fas fa-plus'
+        // ];
         $bookmarksChildren[] = [
             'label' => __('Manage Bookmarks'),
             'url' => $baseurl . '/bookmarks/index',
@@ -951,6 +1013,7 @@ class NavbarHelper extends AppHelper {
 
         return [
             'type' => 'root',
+            'id'   => 'bookmarks',
             'label' => __('Bookmarks'),
             'icon' => 'fas fa-star',
             'children' => $bookmarksChildren
@@ -961,38 +1024,129 @@ class NavbarHelper extends AppHelper {
     private function buildAccountMenu(array $context, $baseurl)
     {
         extract($context);
+        $user_icon = !empty($me['Role']['perm_site_admin']) ? 'misp-icon misp-icon-user3 misp-simple' : 'misp-icon misp-icon-user1 misp-simple';
 
-        $profileChildren = [
+        $profileChildren = [];
+        $themeMenu = $this->buildBootstrapThemeMenu($context);
+        if ($themeMenu !== null) {
+            $profileChildren[] = $themeMenu;
+        }
+        // Only a Bootstrap theme with both a light and a dark palette has
+        // anything to toggle.
+        if ($context['darkModeToggle'] ?? true) {
+            $profileChildren[] = [
+                'type' => 'darkMode',
+                'label' => __('Dark mode'),
+                'icon'  => 'fas fa-moon',
+            ];
+        }
+        $profileChildren = array_merge($profileChildren, [
+            ['divider' => true],
+            [
+                'type' => 'tutorial',
+                'label' => __('Replay the tutorial'),
+                'icon' => 'fas fa-graduation-cap',
+            ],
+            ['divider' => true],
             [
                 'label' => __('My Profile'),
                 'url' => $baseurl . '/users/view/me',
                 'controller' => 'users',
                 'action' => 'view',
-                'icon' => 'fas fa-user'
+                'icon' => $user_icon
             ],
+            [
+                'label' => __('Periodic summary'),
+                'url' => $baseurl . '/users/viewPeriodicSummary/daily',
+                'controller' => 'users',
+                'action' => 'viewPeriodicSummary',
+                'icon' => 'fas fa-envelope-open-text'
+            ],
+            ['divider' => true],
             [
                 'label' => __('Log out'),
                 'url' => $baseurl . '/users/logout',
                 'controller' => 'users',
                 'action' => 'logout',
-                'icon' => 'fas fa-right-from-bracket'
+                'icon' => 'fas fa-right-from-bracket',
+                'requirement' => empty(Configure::read('Plugin.CustomAuth_disable_logout')),
             ]
-        ];
+        ]);
 
-        $orgLogo = $this->OrgImg->getOrgLogo($me, 20);
+        $orgLogo = $this->OrgImg->getOrgLogoV2($me, 20);
 
         // Remove the <a> wrapper of the logo
         $orgLogo = preg_replace('/<a[^>]*>(.*?)<\/a>/i', '$1', $orgLogo);
 
         return [
             'type' => 'root',
+            'id'   => 'account',
             'label' => h($this->UserName->convertEmailToName($me['email'])),
             'image' => $orgLogo,
+            'icon' => $user_icon,
             'children' => $profileChildren
         ];
 
     }
 
+
+    private function buildBootstrapThemeMenu(array $context)
+    {
+        $current = $context['bootstrapTheme'] ?? null;
+        $chosen = !empty($context['bootstrapThemeChosen']);
+        $modes = [
+            'light' => ['icon' => 'fas fa-sun', 'label' => __('Light')],
+            'dark' => ['icon' => 'fas fa-moon', 'label' => __('Dark')],
+            'both' => ['icon' => 'fas fa-circle-half-stroke', 'label' => __('Light and dark')],
+        ];
+
+        $items = [];
+        $visible = 0;
+        $currentLabel = null;
+        foreach (MispTheme::getBootstrapThemes() as $name => $theme) {
+            if ($name === $current) {
+                $currentLabel = $theme['label'];
+            }
+            // Hidden themes ship masked; the dark-mode easter egg in
+            // navbar_actions.ctp unmasks them.
+            $secret = $theme['hide_from_users']
+                && !($chosen && $name === $current);
+            $visible += $secret ? 0 : 1;
+            $items[] = [
+                'type' => 'bootstrapTheme',
+                'theme' => $name,
+                'label' => $theme['label'],
+                'description' => $theme['description'],
+                'modeIcon' => $modes[$theme['mode']]['icon'],
+                'modeLabel' => $modes[$theme['mode']]['label'],
+                'on' => $chosen && $name === $current,
+                'secret' => $secret,
+            ];
+        }
+        if ($visible < 2) {
+            return null;
+        }
+        $default = MispTheme::bootstrapTheme();
+        array_unshift(
+            $items,
+            [
+                'type' => 'bootstrapTheme',
+                'theme' => '',
+                'label' => __('Instance default (%s)', $default['label']),
+                'description' => __('Follow the theme your administrator picks for this instance.'),
+                'modeIcon' => $modes[$default['mode']]['icon'],
+                'modeLabel' => $modes[$default['mode']]['label'],
+                'on' => !$chosen,
+            ],
+            ['divider' => true]
+        );
+        return [
+            'label' => __('Theme'),
+            'icon' => 'fas fa-palette',
+            'value' => $currentLabel,
+            'children' => $items,
+        ];
+    }
 
     /**
      * Recursively filter menu items based on requirement and children visibility
@@ -1061,47 +1215,33 @@ class NavbarHelper extends AppHelper {
         return $result;
     }
 
-    /**
-    * Recursively mark active menu items (robust controller/action matching)
-    */
-    private function markActive(array $items, $currentController, $currentAction = null)
+    private function resolveActiveMenu(string $controller, string $action): ?string
     {
-        foreach ($items as &$item) {
-
-            $item['active'] = false;
-
-            // Direct match on controller
-            if (!empty($item['controller'])) {
-                if (strtolower($item['controller']) === strtolower($currentController)) {
-
-                    // If action is defined, check it too
-                    if (!empty($item['action']) && $currentAction !== null) {
-                        if (strtolower($item['action']) === strtolower($currentAction)) {
-                            $item['active'] = true;
-                        }
-                    } else {
-                        $item['active'] = true;
-                    }
-                }
-            }
-
-            // Recursive children check
-            if (!empty($item['children'])) {
-                $item['children'] = $this->markActive(
-                    $item['children'],
-                    $currentController,
-                    $currentAction
-                );
-
-                foreach ($item['children'] as $child) {
-                    if (!empty($child['active'])) {
-                        $item['active'] = true;
-                        break;
-                    }
-                }
-            }
+        $entry = self::ACTIVE_MENU_MAP[strtolower($controller)] ?? null;
+        if ($entry === null) {
+            return null;
         }
+        if (is_string($entry)) {
+            return $entry;
+        }
+        $action = strtolower($action);
+        if (isset($entry[$action])) {
+            return $entry[$action];
+        }
+        if (strpos($action, 'admin_') === 0 && isset($entry['admin_default'])) {
+            return $entry['admin_default'];
+        }
+        return $entry['default'] ?? null;
+    }
 
+    private function markActive(array $items, ?string $activeMenuId): array
+    {
+        if ($activeMenuId === null) {
+            return $items;
+        }
+        foreach ($items as &$item) {
+            $item['active'] = !empty($item['id']) && $item['id'] === $activeMenuId;
+        }
         return $items;
     }
 

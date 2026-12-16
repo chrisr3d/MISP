@@ -1,5 +1,6 @@
 <?php
 App::uses('AppController', 'Controller');
+App::uses('WarninglistRailCards', 'Tools/RailCards');
 
 /**
  * @property Warninglist $Warninglist
@@ -22,7 +23,9 @@ class WarninglistsController extends AppController
 
     public function index()
     {
-        $filters = $this->IndexFilter->harvestParameters(['value', 'enabled']);
+        $filters = $this->IndexFilter->harvestParameters(
+            ['value', 'category', 'type', 'enabled', 'default', 'id', 'matchValue']
+        );
         if (!empty($filters['value'])) {
             $this->paginate['conditions'] = [
                 'OR' => [
@@ -32,8 +35,57 @@ class WarninglistsController extends AppController
                 ]
             ];
         }
+        if (!empty($filters['id'])) {
+            // `id:3||7||12` — for Warning Lists card links
+            $this->paginate['conditions'][] = [
+                'Warninglist.id' => array_map('intval', (array)$filters['id']),
+            ];
+        }
+        if (isset($filters['category'])) {
+            $this->paginate['conditions'][] = ['Warninglist.category' => $filters['category']];
+        }
+        if (isset($filters['type'])) {
+            $this->paginate['conditions'][] = ['Warninglist.type' => $filters['type']];
+        }
+        if (isset($filters['default'])) {
+            $this->paginate['conditions'][] = ['Warninglist.default' => $filters['default']];
+        }
         if (isset($filters['enabled'])) {
             $this->paginate['conditions'][] = ['Warninglist.enabled' => $filters['enabled']];
+        }
+        if (isset($filters['default'])) {
+            $this->paginate['conditions'][] = ['Warninglist.default' => $filters['default']];
+        }
+        // `matchValue:8.8.8.8` (or `a||b`) — keep only the lists that actually
+        // match the value, using the same lookup as checkValue(). Only enabled
+        // warninglists carry the entry caches needed for matching.
+        $matchValues = [];
+        $matchesByListId = [];
+        if (!empty($filters['matchValue'])) {
+            $matchValues = array_values(array_filter(
+                array_map('trim', (array)$filters['matchValue']),
+                function ($value) {
+                    return $value !== '';
+                }
+            ));
+        }
+        $matchCounts = [];
+        if (!empty($matchValues)) {
+            $matchCounts = array_fill_keys($matchValues, 0);
+            foreach ($this->Warninglist->checkValues($matchValues) as $searched => $lists) {
+                $matchCounts[$searched] = count($lists);
+                foreach ($lists as $list) {
+                    $matchesByListId[$list['id']][] = [
+                        'value' => $searched,
+                        'matched' => $list['matched'],
+                    ];
+                }
+            }
+            $this->paginate['conditions'][] = [
+                'Warninglist.id' => empty($matchesByListId)
+                    ? [-1]
+                    : array_keys($matchesByListId),
+            ];
         }
         $this->Warninglist->addCountField(
             'warninglist_entry_count',
@@ -50,12 +102,32 @@ class WarninglistsController extends AppController
             $validAttributes = array_column($warninglist['WarninglistType'], 'type');
             $warninglist['Warninglist']['valid_attributes'] = implode(', ', $validAttributes);
             unset($warninglist['WarninglistType']);
+            if (!empty($matchValues)) {
+                $id = $warninglist['Warninglist']['id'];
+                $warninglist['Warninglist']['value_matches'] = $matchesByListId[$id] ?? [];
+            }
         }
+        unset($warninglist);
         if ($this->_isRest()) {
             return $this->RestResponse->viewData(['Warninglists' => $warninglists], $this->response->type());
         }
 
+        $categories = $this->Warninglist->find('list', [
+            'fields' => ['Warninglist.category', 'Warninglist.category'],
+            'order' => ['Warninglist.category' => 'ASC']
+        ]);
+        $this->set('categoryOptions', ['' => ''] + $categories);
+
+        $types = $this->Warninglist->find('list', [
+            'fields' => ['Warninglist.type', 'Warninglist.type'],
+            'order' => ['Warninglist.type' => 'ASC']
+        ]);
+        $this->set('typeOptions', ['' => ''] + $types);
+
         $this->set('warninglists', $warninglists);
+        $this->set('warninglistFacts', $this->Warninglist->indexFacts($warninglists));
+        $this->set('matchValues', $matchValues);
+        $this->set('matchCounts', $matchCounts);
         $this->set('passedArgsArray', $filters);
         $this->set('possibleCategories', $this->Warninglist->categories());
     }
@@ -164,7 +236,7 @@ class WarninglistsController extends AppController
                         $entries = $this->Warninglist->parseArray($warninglist['Warninglist']['entries']);
                     } else {
                         $entries = $this->Warninglist->parseFreetext($warninglist['Warninglist']['entries']);
-                        
+
                     }
                     unset($warninglist['Warninglist']['entries']);
                     $warninglist['WarninglistEntry'] = $entries;
@@ -187,6 +259,9 @@ class WarninglistsController extends AppController
         ]);
         if ($this->restResponsePayload) {
             return $this->restResponsePayload;
+        }
+        if(!$this->_isRest()){
+            $this->layout = false;
         }
     }
 
@@ -217,13 +292,19 @@ class WarninglistsController extends AppController
                         $entries = $this->Warninglist->parseArray($warninglist['Warninglist']['entries']);
                     } else {
                         $entries = $this->Warninglist->parseFreetext($warninglist['Warninglist']['entries']);
-                        
                     }
                     unset($warninglist['Warninglist']['entries']);
                     $warninglist['WarninglistEntry'] = $entries;
                 }
                 if (empty($warninglist['WarninglistEntry'])) {
                     $warninglist['Warninglist']['entries'] = ''; // Make model validation fails
+                }
+                // When the field is empty, be sure to select "all types" as the value
+                // instead of keaping the types that have already been saved.
+                if (array_key_exists('matching_attributes', $warninglist['Warninglist'])
+                    && empty($warninglist['Warninglist']['matching_attributes'])
+                ) {
+                    $warninglist['Warninglist']['matching_attributes'] = ['ALL'];
                 }
                 if (isset($warninglist['Warninglist']['matching_attributes']) && is_array($warninglist['Warninglist']['matching_attributes'])) {
                     $warninglist['WarninglistType'] = [];
@@ -255,7 +336,9 @@ class WarninglistsController extends AppController
             $attributes = array_column($this->request->data['WarninglistType'], 'type');
             $this->request->data['Warninglist']['matching_attributes'] = $attributes;
         }
-
+        if(!$this->_isRest()){
+            $this->layout = false;
+        }
         $this->render('add');
     }
 
@@ -268,30 +351,33 @@ class WarninglistsController extends AppController
      * Alternatively search by a substring in the warninglist's named, such as:
      *   {"name": ["%alexa%", "%iana%"], "enabled": 1}
      */
-    public function toggleEnable()
+    public function toggleEnable($passedId = null) 
     {
         if (!$this->request->is('post')) {
             return new CakeResponse(array('body'=> json_encode(array('saved' => false, 'errors' => __('This function only accepts POST requests.'))), 'status' => 200, 'type' => 'json'));
         }
-        if (isset($this->request->data['Warninglist']['data'])) {
-            $id = $this->request->data['Warninglist']['data'];
-        } else {
-            if (!empty($this->request->data['id'])) {
-                $id = $this->request->data['id'];
-            } elseif (!empty($this->request->data['name'])) {
-                if (!is_array($this->request->data['name'])) {
-                    $names = array($this->request->data['name']);
-                } else {
-                    $names = $this->request->data['name'];
+        $id = $passedId;
+        if (empty($id)) {
+            if (isset($this->request->data['Warninglist']['data'])) {
+                $id = $this->request->data['Warninglist']['data'];
+            } else {
+                if (!empty($this->request->data['id'])) {
+                    $id = $this->request->data['id'];
+                } elseif (!empty($this->request->data['name'])) {
+                    if (!is_array($this->request->data['name'])) {
+                        $names = array($this->request->data['name']);
+                    } else {
+                        $names = $this->request->data['name'];
+                    }
+                    $conditions = array();
+                    foreach ($names as $name) {
+                        $conditions['OR'][] = array('LOWER(Warninglist.name) LIKE' => strtolower($name));
+                    }
+                    $id = $this->Warninglist->find('column', array(
+                        'conditions' => $conditions,
+                        'fields' => array('Warninglist.id')
+                    ));
                 }
-                $conditions = array();
-                foreach ($names as $name) {
-                    $conditions['OR'][] = array('LOWER(Warninglist.name) LIKE' => strtolower($name));
-                }
-                $id = $this->Warninglist->find('column', array(
-                    'conditions' => $conditions,
-                    'fields' => array('Warninglist.id')
-                ));
             }
         }
         if (isset($this->request->data['enabled'])) {
@@ -327,25 +413,34 @@ class WarninglistsController extends AppController
             $this->Warninglist->regenerateWarninglistCaches($warningList['Warninglist']['id']);
         }
         if ($success) {
-            return new CakeResponse(array('body'=> json_encode(array('saved' => true, 'success' => $success . __(' warninglist(s) ') . $message)), 'status' => 200, 'type' => 'json')); // TODO: non-SVO lang considerations
-        } else {
-            return new CakeResponse(array('body'=> json_encode(array('saved' => false, 'errors' => __('Warninglist(s) could not be toggled.'))), 'status' => 200, 'type' => 'json'));
+            $msg = $success . __(' warninglist(s) ') . $message;
+            if ($this->request->is('ajax') || $this->request->is('json')) {
+                return new CakeResponse(['body' => json_encode(['saved' => true, 'success' => $msg]),'status' => 200,'type' => 'json']);
+            }
+            $this->Flash->success($msg);
+            return $this->redirect($this->referer() ?: ['action' => 'index']);
         }
+        $errorMsg = __('Warninglist(s) could not be toggled.');
+        if ($this->request->is('ajax') || $this->request->is('json')) {
+            return new CakeResponse(['body' => json_encode(['saved' => false, 'success' => $errorMsg]),'status' => 200,'type' => 'json']);
+        }
+        $this->Flash->error($errorMsg);
+        return $this->redirect($this->referer());
     }
 
     public function enableWarninglist($id, $enable = false)
     {
+        $this->request->allowMethod(['post']);
         $this->Warninglist->id = $id;
         if (!$this->Warninglist->exists()) {
             throw new NotFoundException(__('Invalid Warninglist.'));
         }
-        // DBMS interoperability: convert boolean false to integer 0 so cakephp doesn't try to insert an empty string into the database
         if ($enable === false) {
             $enable = 0;
         }
         $this->Warninglist->saveField('enabled', $enable);
         $this->Warninglist->regenerateWarninglistCaches($id);
-        if ($enable === 0) {
+        if ($enable === 0 || $enable === '0') {
             $this->Flash->success(__('Warninglist disabled'));
         }
         else {
@@ -368,12 +463,19 @@ class WarninglistsController extends AppController
         if (!is_numeric($id)) {
             throw new NotFoundException(__('Invalid ID.'));
         }
+        $page = !$this->IndexFilter->isCsv() && !$this->_isRest();
         $warninglist = $this->Warninglist->find('first', array(
-            'contain' => array('WarninglistEntry', 'WarninglistType'),
+            'contain' => $page ? ['WarninglistType'] : ['WarninglistEntry', 'WarninglistType'],
             'conditions' => array('id' => $id))
         );
         if (empty($warninglist)) {
             throw new NotFoundException(__('Warninglist not found.'));
+        }
+        if ($page) {
+            $railCards = new WarninglistRailCards();
+            $this->set('railCards', RailCard::byId([
+                $railCards->slot('warninglist-contents', $id),
+            ]));
         }
         if ($this->IndexFilter->isCsv()) {
             $csv = [];
@@ -394,6 +496,85 @@ class WarninglistsController extends AppController
 
         $this->set('warninglist', $warninglist);
         $this->set('possibleCategories', $this->Warninglist->categories());
+    }
+
+    /**
+     * A warninglist's entries, a page at a time.
+     *
+     * @param int $id
+     */
+    public function entries($id)
+    {
+        $warninglist = $this->Warninglist->find('first', [
+            'recursive' => -1,
+            'conditions' => ['Warninglist.id' => $id],
+            'fields' => ['Warninglist.id', 'Warninglist.type'],
+        ]);
+        if (empty($warninglist)) {
+            throw new NotFoundException(__('Warninglist not found.'));
+        }
+        $conditions = ['WarninglistEntry.warninglist_id' => $warninglist['Warninglist']['id']];
+        $filter = trim((string)($this->passedArgs['filter'] ?? ''));
+        if ($filter !== '') {
+            $like = '%' . str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], $filter) . '%';
+            $conditions['OR'] = [
+                'WarninglistEntry.value LIKE' => $like,
+                'WarninglistEntry.comment LIKE' => $like,
+            ];
+        }
+        // In the order the list was written: sorting a million entries by value would sort them all
+        $this->paginate = [
+            'WarninglistEntry' => [
+                'conditions' => $conditions,
+                'fields' => ['WarninglistEntry.id', 'WarninglistEntry.value', 'WarninglistEntry.comment'],
+                'order' => ['WarninglistEntry.id' => 'ASC'],
+                'limit' => 60,
+                'maxLimit' => 240,
+                'recursive' => -1,
+            ],
+        ];
+        $this->set('entries', $this->paginate('WarninglistEntry', [], ['WarninglistEntry.id', 'id']));
+        $this->set('listType', $warninglist['Warninglist']['type']);
+        $this->set('id', $warninglist['Warninglist']['id']);
+        $this->set('passedArgsArray', $this->passedArgs);
+        $this->layout = false;
+        $this->render('ajax/entries');
+    }
+
+    /**
+     * Whether this warninglist alone would flag ?value=, as JSON.
+     *
+     * @param int $id
+     */
+    public function testValue($id)
+    {
+        $warninglist = $this->Warninglist->find('first', [
+            'recursive' => -1,
+            'conditions' => ['Warninglist.id' => $id],
+        ]);
+        if (empty($warninglist)) {
+            throw new NotFoundException(__('Warninglist not found.'));
+        }
+        $result = (new WarninglistRailCards())->test($warninglist, $this->request->query('value'));
+        return $this->RestResponse->viewData($result, 'json');
+    }
+
+    /**
+     * One of the warninglist page's lazy rail cards.
+     *
+     * @param int $id
+     * @param string $cardId
+     */
+    public function railCard($id, $cardId)
+    {
+        $warninglist = $this->Warninglist->find('first', [
+            'recursive' => -1,
+            'conditions' => ['Warninglist.id' => $id],
+        ]);
+        if (empty($warninglist)) {
+            throw new NotFoundException(__('Warninglist not found.'));
+        }
+        $this->_renderRailCard((new WarninglistRailCards())->lazy($cardId, $warninglist));
     }
 
     public function import()
@@ -450,6 +631,31 @@ class WarninglistsController extends AppController
         return $this->RestResponse->viewData($output, 'json');
     }
 
+    public function checkValue()
+    {
+        if (!$this->_isRest()) {
+            return $this->redirect(['action' => 'index']);
+        }
+        if (!$this->request->is('post')) {
+            return $this->RestResponse->describe('Warninglists', 'checkValue', false, $this->response->type());
+        }
+        if (empty($this->request->data)) {
+            throw new NotFoundException(__('No valid data received.'));
+        }
+        $data = $this->request->data;
+        if (is_array($data) && isset($data['Warninglist'])) {
+            $data = $data['Warninglist'];
+        }
+        if (!is_array($data)) {
+            $data = array($data);
+        }
+        if (array_key_exists('[]', $data)) {
+            $data = $data['[]'];
+        }
+        $hits = $this->Warninglist->checkValues($data);
+        return $this->RestResponse->viewData($hits, $this->response->type());
+    }
+
     public function delete($id)
     {
         $this->CRUD->delete($id, [
@@ -461,48 +667,80 @@ class WarninglistsController extends AppController
         }
     }
 
-    public function checkValue()
+    public function deleteSelection($id = null)
     {
-        if ($this->request->is('post')) {
-            if (empty($this->request->data)) {
-                throw new NotFoundException(__('No valid data received.'));
+        return $this->CRUD->deleteSelection($id, [
+            'modelName' => 'Warninglist',
+            'restName' => 'Warninglists',
+            'itemName' => 'warninglist',
+            'view' => 'ajax/warninglistDeleteConfirmationForm',
+            'checkModifyCallback' => function() {
+                return $this->userRole['perm_site_admin'];
+            },
+            'multiSuccessMessageCallback' => function($count) {
+                return __n('%s warninglist deleted.', '%s warninglists deleted.', $count, $count);
             }
-            $data = $this->request->data;
-            if (is_array($data) && isset($data['Warninglist'])) {
-                $data = $data['Warninglist'];
-            }
-            if (!is_array($data)) {
-                $data = array($data);
-            }
-            if (array_key_exists('[]', $data)) {
-                $data = $data['[]'];
-            }
+        ]);
+    }
 
-            $hits = array();
-            $warninglists = $this->Warninglist->getEnabled();
-            foreach ($data as $dataPoint) {
-                $dataPoint = trim($dataPoint);
-                foreach ($warninglists as $warninglist) {
-                    $values = $this->Warninglist->getFilteredEntries($warninglist);
-                    $result = $this->Warninglist->checkValue($values, $dataPoint, '', $warninglist['Warninglist']['type']);
-                    if ($result !== false) {
-                        $hits[$dataPoint][] = [
-                            'id' => $warninglist['Warninglist']['id'],
-                            'name' => $warninglist['Warninglist']['name'],
-                            'matched' => $result[0],
-                        ];
+    public function massEnable($idList = null)
+    {
+        return $this->_massToggleState($idList, 1);
+    }
+
+    public function massDisable($idList = null)
+    {
+        return $this->_massToggleState($idList, 0);
+    }
+
+    private function _massToggleState($idList = null, $state = 1)
+    {
+        $ids = $this->_massActionIdList($idList, 'Warninglist');
+
+        if (empty($ids)) {
+            $message = __('Invalid IDs provided.');
+            if ($this->_isRest()) {
+                return $this->RestResponse->saveFailResponse('Warninglists', 'massToggle', false, $message, $this->response->type());
+            }
+            return new CakeResponse(['body' => json_encode(['saved' => false, 'errors' => $message]), 'status' => 200, 'type' => 'json']);
+        }
+
+        if ($this->request->is('post') || $this->request->is('put')) {
+            $successCount = 0;
+
+            foreach ($ids as $id) {
+                $this->Warninglist->id = $id;
+                if ($this->Warninglist->exists()) {
+                    if ($this->Warninglist->saveField('enabled', $state)) {
+                        // Empty cache
+                        $this->Warninglist->regenerateWarninglistCaches($id);
+                        $successCount++;
                     }
                 }
             }
+
+            $actionText = $state ? __('enabled') : __('disabled');
+            $message = __('%s Warninglists successfully %s.', $successCount, $actionText);
+
             if ($this->_isRest()) {
-                return $this->RestResponse->viewData($hits, $this->response->type());
+                return $this->RestResponse->saveSuccessResponse('Warninglists', 'massToggle', false, $this->response->type(), $message);
             }
-            $this->set('hits', $hits);
-            $this->set('data', $data);
-        } else {
-            if ($this->_isRest()) {
-                return $this->RestResponse->describe('Warninglists', 'checkValue', false, $this->response->type());
+            if ($this->request->is('ajax')) {
+                return new CakeResponse(['body' => json_encode(['saved' => true, 'success' => $message]), 'status' => 200, 'type' => 'json']);
             }
+
+            $this->Flash->success($message);
+            return $this->redirect($this->referer(['action' => 'index']));
         }
+
+        $this->layout = false;
+        $this->set('actionText', $state ? __('enable') : __('disable'));
+        $this->set('idArray', $ids);
+        $this->set('state', $state);
+        // The confirmation form carries the list back in Warninglist.id - a
+        // JSON list in the POST URL is black-holed, see _massActionIdList().
+        $this->request->data['Warninglist']['id'] = json_encode($ids);
+        $this->set('url', '/warninglists/' . ($state ? 'massEnable' : 'massDisable'));
+        $this->render('ajax/warninglistToggleConfirmationForm');
     }
 }

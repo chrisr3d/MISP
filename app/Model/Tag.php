@@ -1,5 +1,9 @@
 <?php
 App::uses('AppModel', 'Model');
+App::uses('ComplexQueryTool', 'Tools');
+App::uses('TmpFileTool', 'Tools');
+App::uses('JsonTool', 'Tools');
+App::uses('LegacyStixIngest', 'Tools');
 
 /**
  * @property EventTag $EventTag
@@ -57,7 +61,6 @@ class Tag extends AppModel
             'className' => 'EventTag',
             'dependent' => true
         ),
-        'TemplateTag',
         'FavouriteTag' => array(
             'dependent' => true
         ),
@@ -89,6 +92,36 @@ class Tag extends AppModel
     const RE_GALAXY = '/misp-galaxy:[^:="]+="[^"]+"/i';
     const RE_CUSTOM_GALAXY = '/misp-galaxy:[^:="]+="[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}"/i';
     const RE_CUSTOM_CLUSTER_FROM_DEFAULT_GALAXY = '/misp-galaxy:(?:(?![a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}).)+="[^"]+"/i';
+
+    /**
+     * The fields of the restSearch `query` tree (ComplexQueryTool); every tag is visible,
+     * as on the index. numerical_value is the stored one, not the user's override.
+     */
+    const QUERY_FIELDS = [
+        'id' => ['kind' => 'int', 'column' => 'Tag.id', 'level' => ['tag']],
+        'name' => ['kind' => 'string', 'column' => 'Tag.name', 'level' => ['tag']],
+        'colour' => ['kind' => 'string', 'column' => 'Tag.colour', 'lower' => true, 'ops' => ComplexQueryTool::EXACT_STRING_OPS, 'level' => ['tag']],
+        'exportable' => ['kind' => 'bool', 'column' => 'Tag.exportable', 'level' => ['tag']],
+        'org_id' => ['kind' => 'int', 'column' => 'Tag.org_id', 'level' => ['tag']],
+        'user_id' => ['kind' => 'int', 'column' => 'Tag.user_id', 'level' => ['tag']],
+        'hide_tag' => ['kind' => 'bool', 'column' => 'Tag.hide_tag', 'level' => ['tag']],
+        'numerical_value' => ['kind' => 'int', 'column' => 'Tag.numerical_value', 'nullable' => 'Tag.numerical_value', 'level' => ['tag']],
+        'is_galaxy' => ['kind' => 'bool', 'column' => 'Tag.is_galaxy', 'level' => ['tag']],
+        'is_custom_galaxy' => ['kind' => 'bool', 'column' => 'Tag.is_custom_galaxy', 'level' => ['tag']],
+        'local_only' => ['kind' => 'bool', 'column' => 'Tag.local_only', 'level' => ['tag']],
+    ];
+
+    const REST_SEARCH_ORDER_FIELDS = [
+        'Tag' => ['id', 'name', 'numerical_value'],
+    ];
+
+    const REST_SEARCH_CHUNK = 1000;
+
+    public $validFormats = [
+        'json' => ['json', 'JsonExport', 'json'],
+        'count' => ['txt', 'CountExport', 'txt'],
+    ];
+
     private $tagOverrides = false;
 
     private $cachedTagsByName = [];
@@ -176,6 +209,37 @@ class Tag extends AppModel
     }
 
     /**
+     * The condition matching tag names the way the unique index does.
+     *
+     * tags.name is case-insensitive. On MySQL that is the column's collation
+     * (utf8mb4_unicode_ci), so a plain equality matches every casing straight
+     * off the unique key, and wrapping the column in LOWER() would throw that
+     * key away and scan the table per lookup (#11114). PostgreSQL has no
+     * collation that does this; there the uniqueness is a unique index over
+     * lower(name), and the comparison is spelled through LOWER() so the
+     * planner takes that index instead.
+     *
+     * @param string|array $names One name, or a list of them for an IN.
+     * @param string|null $operator An operator to append CakePHP-style, such
+     *   as 'LIKE'; a pattern is lower-cased with the column on PostgreSQL.
+     * @return array One condition, keyed on the field expression.
+     */
+    public function nameCondition($names, $operator = null)
+    {
+        $field = 'Tag.name';
+        if (!$this->isMysql()) {
+            $field = 'LOWER(Tag.name)';
+            $names = is_array($names)
+                ? array_map('mb_strtolower', $names)
+                : mb_strtolower((string)$names);
+        }
+        if ($operator !== null) {
+            $field .= ' ' . $operator;
+        }
+        return array($field => $names);
+    }
+
+    /**
      * @param array $user
      * @param string $tagName
      * @return mixed|null
@@ -183,7 +247,7 @@ class Tag extends AppModel
     public function lookupTagIdForUser(array $user, $tagName)
     {
         $conditions = $this->createConditions($user);
-        $conditions['LOWER(Tag.name)'] = mb_strtolower($tagName);
+        $conditions = array_merge($conditions, $this->nameCondition($tagName));
 
         $tagId = $this->find('first', array(
             'conditions' => $conditions,
@@ -198,13 +262,40 @@ class Tag extends AppModel
     }
 
     /**
+     * Tags among $tagIds that $user may attach, restricted tags included only for their org/user.
+     *
+     * @param array $user
+     * @param array $tagIds
+     * @return array Tag.id => local_only flag
+     */
+    public function attachableTagIdsForUser(array $user, array $tagIds)
+    {
+        if (empty($tagIds)) {
+            return [];
+        }
+        $conditions = $this->createConditions($user);
+        $conditions['Tag.id'] = $tagIds;
+        $tags = $this->find('all', [
+            'conditions' => $conditions,
+            'recursive' => -1,
+            'fields' => ['Tag.id', 'Tag.local_only'],
+            'callbacks' => false,
+        ]);
+        $result = [];
+        foreach ($tags as $tag) {
+            $result[(int)$tag['Tag']['id']] = !empty($tag['Tag']['local_only']);
+        }
+        return $result;
+    }
+
+    /**
      * @param string $tagName
      * @return int|mixed
      */
     public function lookupTagIdFromName($tagName)
     {
         $tagId = $this->find('first', array(
-            'conditions' => array('LOWER(Tag.name)' => mb_strtolower($tagName)),
+            'conditions' => $this->nameCondition($tagName),
             'recursive' => -1,
             'fields' => array('Tag.id'),
             'callbacks' => false,
@@ -235,16 +326,6 @@ class Tag extends AppModel
         return $this->find('all', array('conditions' => $conditions, 'recursive' => -1));
     }
 
-    /**
-     * @param array $accept
-     * @param array $reject
-     * @deprecated Use EventTag::fetchEventTagIds instead
-     */
-    public function fetchEventTagIds($accept, $reject)
-    {
-        $this->EventTag->fetchEventTagIds($accept, $reject);
-    }
-
     // find all of the tag Ids that belong to the accepted tags and the rejected tags
     public function fetchTagIdsSimple($tags = array())
     {
@@ -259,21 +340,6 @@ class Tag extends AppModel
     }
 
     // find all of the tag Ids that belong to the accepted tags and the rejected tags
-    public function fetchTagIds($accept = array(), $reject = array())
-    {
-        $acceptIds = array();
-        $rejectIds = array();
-        if (!empty($accept)) {
-            $acceptIds = $this->findTagIdsByTagNames($accept);
-            if (empty($acceptIds)) {
-                $acceptIds[] = -1;
-            }
-        }
-        if (!empty($reject)) {
-            $rejectIds = $this->findTagIdsByTagNames($reject);
-        }
-        return array($acceptIds, $rejectIds);
-    }
 
     /**
      * pass a list of tag names to receive a list of matched tag IDs
@@ -329,9 +395,12 @@ class Tag extends AppModel
      */
     public function captureTag(array $tag, array $user, $force=false)
     {
+        $tag['name'] = LegacyStixIngest::current()->tagName($tag['name']);
+        // Every casing of the name matches, off the unique index - see
+        // nameCondition() for how each engine spells that.
         $existingTag = $this->find('first', array(
             'recursive' => -1,
-            'conditions' => array('LOWER(name)' => mb_strtolower($tag['name'])),
+            'conditions' => $this->nameCondition($tag['name']),
             'fields' => ['id', 'org_id', 'user_id'],
             'callbacks' => false,
         ));
@@ -372,6 +441,49 @@ class Tag extends AppModel
             return false;
         }
         return $existingTag['Tag']['id'];
+    }
+
+    /**
+     * The two ai-computer-assisted provenance tags the AI module puts on
+     * everything it produces (Module::AI_PROVENANCE_TAGS), guaranteed to
+     * exist before an AI write: a name the taxonomy knows is enabled through
+     * the Taxonomy model (its colour, linked to the taxonomy, the taxonomy
+     * itself left as it is); a name it does not know (taxonomy not loaded,
+     * or an older version) is created as a plain tag. No perm_tag_editor is
+     * needed for these two names. An existing row reserved for another
+     * organisation or user stays unusable and comes back as false.
+     *
+     * @param array $user
+     * @return array tag name => tag id, or false when the tag cannot be used
+     */
+    public function captureAiProvenanceTags(array $user)
+    {
+        App::uses('Module', 'Model');
+        $names = Module::AI_PROVENANCE_TAGS;
+        // Every casing matches, off the unique index - see nameCondition().
+        $existing = $this->find('list', array(
+            'conditions' => $this->nameCondition($names),
+            'fields' => array('Tag.name', 'Tag.id'),
+            'recursive' => -1,
+        ));
+        $existingLower = array_map('mb_strtolower', array_keys($existing));
+        $missing = array();
+        foreach ($names as $name) {
+            if (!in_array(mb_strtolower($name), $existingLower, true)) {
+                $missing[] = $name;
+            }
+        }
+        if (!empty($missing)) {
+            // Creates only the listed names the taxonomy knows; false when
+            // the taxonomy is not loaded. captureTag() below covers the rest.
+            $Taxonomy = ClassRegistry::init('Taxonomy');
+            $Taxonomy->addTags(Module::AI_PROVENANCE_TAXONOMY, $missing);
+        }
+        $ids = array();
+        foreach ($names as $name) {
+            $ids[$name] = $this->captureTag(array('name' => $name), $user, true);
+        }
+        return $ids;
     }
 
     /**
@@ -613,219 +725,6 @@ class Tag extends AppModel
     }
 
     /**
-     * @deprecated Not used anywhere
-     * @param $user
-     * @return string
-     * @throws Exception
-     */
-    public function fixMitreTags($user)
-    {
-        $full_print_buffer = '';
-        $this->GalaxyCluster = Classregistry::init('GalaxyCluster');
-        // first find all tags that are the bad tags:
-        // - the enterprise-, pre- and mobile-attack
-        // - the old version of the MITRE tag (without Txx, Pxx, ...)
-        $mitre_categories = array('attack-pattern', 'course-of-action', 'intrusion-set', 'malware', 'mitre-tool');
-        $mitre_stages = array('enterprise-attack', 'pre-attack', 'mobile-attack');
-        $cluster_names = $this->GalaxyCluster->find('list',
-            array('fields' => array('GalaxyCluster.tag_name'),
-                  'group' => array('GalaxyCluster.id', 'GalaxyCluster.tag_name'),
-                  'conditions' => array('GalaxyCluster.tag_name LIKE' => 'misp-galaxy:mitre-%')
-              ));
-        // this is a mapping to keep track of what old tag we need to change (key) to what new tag(value)
-        // key = old_tag_id, value = new_tag_name
-        $mappings = array();
-        // First find all tags which are the old format, but who's string needs to be updated
-        // Example: mitre-malware="XAgentOSX" => mitre-malware="XAgentOSX - S0161"
-        // Once found we will add these to a mapping
-        foreach ($mitre_categories as $category) {
-            $tag_start = 'misp-galaxy:mitre-' . $category;
-            // print("<h2>### Searching for $category</h2>");
-            $tags = $this->find('all', array(
-                'conditions' => array('Tag.name LIKE' => $tag_start . '=%'),
-                'recursive' => -1));
-            // print_r($tags);
-            foreach ($tags as $tag) {
-                $old_tag_name = $tag['Tag']['name'];
-                $old_tag_id = $tag['Tag']['id'];
-                $old_tag_name_without_quote = rtrim($old_tag_name, '"') . ' -';
-                foreach ($cluster_names as $cluster_name) {
-                    // print("Searching for $old_tag_name in $cluster_name<br>");
-                    if (strstr($cluster_name, $old_tag_name_without_quote)) {
-                        // print("FOUND - $old_tag_name - $cluster_name<br/>");
-                        $mappings[$old_tag_id] = $cluster_name;
-                        break;
-                    }
-                }
-            }
-        }
-        // Now find all tags that are from the enterprise, pre-attack and mobile-attack galaxies
-        foreach ($mitre_stages as $stage) {
-            foreach ($mitre_categories as $category) {
-                $tag_start = 'misp-galaxy:mitre-' . $stage . '-' . $category;
-                // print("<h2>### Searching for $stage-$category</h2>");
-                $tags = $this->find('all', array(
-                    'conditions' => array('Tag.name LIKE' => $tag_start . '=%'),
-                    'recursive' => -1));
-                // print_r($tags);
-                foreach ($tags as $tag) {
-                    $old_tag_name = $tag['Tag']['name'];
-                    $old_tag_id = $tag['Tag']['id'];
-                    $new_tag_name = str_replace($stage.'-', '', $old_tag_name);
-                    // print("Changing $old_tag_name to $new_tag_name<br/>");
-                    if (in_array($new_tag_name, $cluster_names)) {
-                        // valid tag as it exists in the galaxies, add to mapping
-                        $mappings[$old_tag_id] = $new_tag_name;
-                    } else {
-                        // invalid tag, do some more magic
-                        // print("Invalid new tag ! $old_tag_name to $new_tag_name<br/>");
-                        $old_tag_name_without_quote = rtrim($new_tag_name, '"');
-                        $found = false;
-                        foreach ($cluster_names as $cluster_name) {
-                            // print("Searching for $old_tag_name in $cluster_name<br>");
-                            if (strstr($cluster_name, $old_tag_name_without_quote)) {
-                                // print("-> FOUND - $old_tag_name - $cluster_name<br/>");
-                                $mappings[$old_tag_id] = $cluster_name;
-                                $found = true;
-                                break;
-                            }
-                        }
-                        if (!$found) {
-                            print("Issue with tag, could not find a substitution, skipping: $old_tag_name<br/>");
-                        }
-                    }
-
-                }
-            }
-        }
-        $full_print_buffer .= "<h2>Mappings</h2>";
-        $full_print_buffer .= "<pre>". print_r($mappings, true) . "</pre>";
-        // now we know which tags (they keys of the mapping) need to be changed
-        // find all events and attributes using these tags and update them with the new version
-        $this->EventTag = Classregistry::init('EventTag');
-        $this->AttributeTag = Classregistry::init('AttributeTag');
-        $this->Event = Classregistry::init('Event');
-        $this->Attribute = ClassRegistry::init('MispAttribute');
-        $full_print_buffer .= "<h2>Conversion</h2>";
-        foreach ($mappings as $old_tag_id => $new_tag_name) {
-            $print_buffer = "";
-            $print_buffer .= "$old_tag_id => $new_tag_name<br/>";
-            $changed = False;
-            $new_tag = array(
-                'name' => $new_tag_name,
-                'colour' => '#0088cc');
-            $new_tag_id = $this->captureTag($new_tag, $user);
-            $print_buffer .= "&nbsp; New tag id $new_tag_id<br>";
-            //
-            // Events
-            //
-            $ets = $this->EventTag->find('all', array(
-                'recursive' => -1,
-                'conditions' => array('tag_id' => $old_tag_id),
-                'contain' => array('Event')
-            ));
-            foreach ($ets as $et) {
-                $event = $et['Event'];
-                // skip events that are not from this instance or are locked (coming form another MISP)
-                if ($event['locked'] || $event['org_id'] != $event['orgc_id']) {
-                    $print_buffer .= "&nbsp; Skipping event ".$event['id']."... not from here<br>";
-                    continue;
-                }
-                $changed = True;
-
-                // remove the old EventTag
-                $print_buffer .= "&nbsp; Deleting event_tag ".$et['EventTag']['id']." for event ".$event['id']."<br>";
-                $this->EventTag->softDelete($et['EventTag']['id']);
-
-                // add the new Tag to the event
-                $new_et = array('EventTag' => array(
-                    'event_id' => $event['id'],
-                    'tag_id' => $new_tag_id
-                ));
-
-                // check if the tag is already attached to the event - WARNING if data structures change this might break
-                $exists = $this->EventTag->find('first', array(
-                    'recursive' => -1,
-                    'conditions' => $new_et['EventTag']));
-                if (empty($exists)) {
-                    // tag not yet associated with event
-                    $print_buffer .= "&nbsp; Saving new tag association: event_id=".$event['id']." tag_id=".$new_tag_id."<br>";
-                    $this->EventTag->save($new_et);
-                    // increment the Event timestamp and save the event
-                    $print_buffer .= "&nbsp; Saving the event with incremented timestamp<br>";
-                    $event['timestamp'] += 1;
-                    $this->Event->save($event);
-                } else {
-                    $print_buffer .= "&nbsp; Not adding new tag as it's already associated to the event:  event_id=".$event['id']." tag_id=".$new_tag_id."<br>";
-                }
-            }
-
-            //
-            // Attributes with tags
-            //
-            // find all AttributeTags for this specific tag. We do not load the attribute immediately as it's faster/better to only do this additional lookup when needed. (data we need to change)
-            $ats = $this->AttributeTag->find('all', array(
-                'recursive' => -1,
-                'conditions' => array('tag_id' => $old_tag_id),
-            ));
-            foreach ($ats as $at) {
-                // $print_buffer .= "&nbsp; ".print_r($at, true)."<br>";
-                $event = $this->Event->find('first', array(
-                    'recursive' => -1,
-                    'conditions' => array('id' => $at['AttributeTag']['event_id'])
-                ))['Event'];
-                // $print_buffer .= "<pre>".print_r($event, true)."</pre>";
-                // skip events that are not from this instance or are locked (coming form another MISP)
-                if ($event['locked'] || $event['org_id'] != $event['orgc_id']) {
-                    $print_buffer .= "&nbsp; Skipping attribute for event ".$event['id']."... not from here<br>";
-                    continue;
-                }
-                $attribute = $this->Attribute->find('first', array(
-                    'recursive' => -1,
-                    'conditions' => array('id' => $at['AttributeTag']['attribute_id'])
-                ))['Attribute'];
-                $changed = True;
-
-                // remove the old AttributeTag
-                $print_buffer .= "&nbsp; Deleting attribute_tag ".$at['AttributeTag']['id']." for attribute ".$attribute['id']." for event ".$event['id']."<br>";
-                $this->AttributeTag->softDelete($at['AttributeTag']['id']);
-
-                // add the new Tag to the event
-                $new_at = array('AttributeTag' => array(
-                    'event_id' => $event['id'],
-                    'attribute_id' => $attribute['id'],
-                    'tag_id' => $new_tag_id
-                ));
-                // check if the tag is already attached to the event - WARNING if data structures change this might break
-                $exists = $this->AttributeTag->find('first', array(
-                    'recursive' => -1,
-                    'conditions' => $new_at['AttributeTag']));
-                if (empty($exists)) {
-                    // tag not yet associated with attribute
-                    $print_buffer .= "&nbsp; Saving new tag association: attribute_id=".$attribute['id']." event_id=".$event['id']." tag_id=".$new_tag_id."<br>";
-                    $this->AttributeTag->save($new_at);
-                    // increment the Attribute/Event timestamp and save them
-                    $print_buffer .= "&nbsp; Saving the attribute/event with incremented timestamp<br>";
-                    $attribute['timestamp'] += 1;
-                    $this->Attribute->save($attribute);
-                    $event['timestamp'] += 1;
-                    $this->Event->save($event);
-                } else {
-                    $print_buffer .= "&nbsp; Not adding new tag as it's already associated to the attribute: attribute_id=".$attribute['id']."  event_id=".$event['id']." tag_id=".$new_tag_id."<br>";
-                }
-            }
-
-            if ($changed) {
-                $full_print_buffer .= $print_buffer;
-            } else {
-                // print("Tag has no 'unlocked' events or attributes: $old_tag_id => $new_tag_name<br/>");
-                // $full_print_buffer .= $print_buffer;
-            }
-        }
-        return $full_print_buffer;
-    }
-
-    /**
      * Similar method as `Event::massageTags`, but just removes tags that are part of existing galaxy
      * @param array $user
      * @param array $data
@@ -933,5 +832,319 @@ class Tag extends AppModel
             ]);
         }
         return $this->cachedTagsByName;
+    }
+
+
+    public function getAllTagsForSelect($user)
+    {
+        $conditions = $this->createConditions($user);
+        $conditions['Tag.is_galaxy'] = 0;
+        $conditions['Tag.hide_tag'] = 0;
+        $conditions['Tag.local_only'] = 0;
+
+        $tags = $this->find('all', [
+            'conditions' => $conditions,
+            'recursive' => -1,
+            'order' => ['Tag.name ASC'],
+            'fields' => ['Tag.id', 'Tag.name']
+        ]);
+
+        return Hash::combine($tags, '{n}.Tag.id', '{n}.Tag.name');
+    }
+
+    /**
+     * The "All Tags" category of the BS5 tag picker: the tags of
+     * getAllTagsForSelect() less those of the taxonomies not enabled, shaped
+     * as a list carrying the colour, which the picker needs to draw a tag
+     * exactly like Badges/tag.ctp does.
+     *
+     * @param array $user
+     * @return array [['id' => int, 'name' => string, 'colour' => string], ...]
+     */
+    public function getAllTagsForPicker($user)
+    {
+        $conditions = $this->createConditions($user);
+        $conditions['Tag.is_galaxy'] = 0;
+        $conditions['Tag.hide_tag'] = 0;
+        $conditions['Tag.local_only'] = 0;
+        $enabled = $this->enabledTaxonomyCondition();
+        if (!empty($enabled)) {
+            $conditions[] = $enabled;
+        }
+
+        $tags = $this->find('all', [
+            'conditions' => $conditions,
+            'recursive' => -1,
+            'order' => ['Tag.name ASC'],
+            'fields' => ['Tag.id', 'Tag.name', 'Tag.colour']
+        ]);
+
+        return array_map(function (array $tag) {
+            return $this->pickerTagEntry($tag['Tag']);
+        }, $tags);
+    }
+
+    /**
+     * Leaves out the tags of the taxonomies not enabled, which the tag
+     * pickers do not offer to attach.
+     *
+     * @return array a find() condition, empty when every taxonomy is enabled
+     */
+    public function enabledTaxonomyCondition()
+    {
+        $namespaces = ClassRegistry::init('Taxonomy')->disabledNamespaces();
+        if (empty($namespaces)) {
+            return [];
+        }
+        // Raw: CakePHP reads a ':' in a condition key as a placeholder.
+        $db = $this->getDataSource();
+        $list = implode(', ', array_map(function ($namespace) use ($db) {
+            return $db->value($namespace, 'string');
+        }, $namespaces));
+        return ['OR' => [
+            'Tag.name NOT LIKE' => '_%:%',
+            "LOWER(TRIM(SUBSTRING_INDEX(Tag.name, ':', 1))) NOT IN ($list)",
+        ]];
+    }
+
+    /**
+     * What the tags index's cards tell about a page of tags beyond its rows:
+     * the taxonomy a tag's namespace belongs to and the entry it is, the
+     * galaxy cluster it names, and the date of the latest event the user can
+     * see carrying it.
+     *
+     * @param array $tags the page, as TagsController::index() finds it
+     * @param array $user
+     * @return array tag id => ['taxonomy' => ?array, 'cluster' => ?array, 'last_event' => ?int]
+     */
+    public function indexCardFacts(array $tags, array $user)
+    {
+        $facts = [];
+        $byNamespace = $galaxyNames = $used = [];
+        foreach ($tags as $row) {
+            $tag = $row['Tag'];
+            $id = (int)$tag['id'];
+            $facts[$id] = ['taxonomy' => null, 'cluster' => null, 'last_event' => null];
+            if (!empty($tag['is_galaxy'])) {
+                $galaxyNames[$tag['name']] = $id;
+            } elseif (($colon = strpos($tag['name'], ':')) > 0) {
+                $byNamespace[mb_strtolower(substr($tag['name'], 0, $colon))][] = $id;
+            }
+            if (!empty($tag['count'])) {
+                $used[] = $id;
+            }
+        }
+        $names = array_column(array_column($tags, 'Tag'), 'name', 'id');
+
+        if (!empty($byNamespace)) {
+            $Taxonomy = ClassRegistry::init('Taxonomy');
+            $taxonomies = $Taxonomy->find('all', [
+                'recursive' => -1,
+                'fields' => ['Taxonomy.id', 'Taxonomy.namespace', 'Taxonomy.enabled'],
+                'conditions' => ['Taxonomy.namespace' => array_keys($byNamespace)],
+            ]);
+            foreach ($taxonomies as $taxonomy) {
+                $taxonomy = $taxonomy['Taxonomy'];
+                $entries = [];
+                foreach ($Taxonomy->getTaxonomy($taxonomy['id'], false)['entries'] ?? [] as $entry) {
+                    $entries[mb_strtoupper($entry['tag'])] = $entry;
+                }
+                foreach ($byNamespace[mb_strtolower($taxonomy['namespace'])] ?? [] as $id) {
+                    $entry = $entries[mb_strtoupper($names[$id])] ?? null;
+                    $facts[$id]['taxonomy'] = [
+                        'id' => (int)$taxonomy['id'],
+                        'namespace' => $taxonomy['namespace'],
+                        'enabled' => !empty($taxonomy['enabled']),
+                        'entry' => $entry !== null,
+                        'expanded' => $entry['expanded'] ?? null,
+                        'description' => $entry['description'] ?? null,
+                    ];
+                }
+            }
+        }
+
+        if (!empty($galaxyNames)) {
+            $clusters = ClassRegistry::init('GalaxyCluster')->fetchGalaxyClusters($user, [
+                'conditions' => ['GalaxyCluster.tag_name' => array_keys($galaxyNames)],
+                'fields' => [
+                    'GalaxyCluster.id', 'GalaxyCluster.value', 'GalaxyCluster.description',
+                    'GalaxyCluster.tag_name', 'GalaxyCluster.default', 'GalaxyCluster.galaxy_id',
+                ],
+                'contain' => [],
+            ]);
+            $galaxies = empty($clusters) ? [] : ClassRegistry::init('Galaxy')->find('all', [
+                'recursive' => -1,
+                'fields' => ['Galaxy.id', 'Galaxy.name', 'Galaxy.icon'],
+                'conditions' => ['Galaxy.id' => array_unique(Hash::extract($clusters, '{n}.GalaxyCluster.galaxy_id'))],
+            ]);
+            $galaxies = array_column(array_column($galaxies, 'Galaxy'), null, 'id');
+            $byName = [];
+            foreach ($galaxyNames as $name => $id) {
+                $byName[mb_strtolower($name)] = $id;
+            }
+            foreach ($clusters as $cluster) {
+                $id = $byName[mb_strtolower($cluster['GalaxyCluster']['tag_name'])] ?? null;
+                if ($id === null || $facts[$id]['cluster'] !== null) {
+                    continue;
+                }
+                $facts[$id]['cluster'] = [
+                    'id' => (int)$cluster['GalaxyCluster']['id'],
+                    'value' => $cluster['GalaxyCluster']['value'],
+                    'description' => $cluster['GalaxyCluster']['description'],
+                    'default' => !empty($cluster['GalaxyCluster']['default']),
+                    'galaxy' => $galaxies[$cluster['GalaxyCluster']['galaxy_id']] ?? [],
+                ];
+            }
+        }
+
+        foreach ($this->EventTag->lastEventDateForTags($used, $user) as $id => $date) {
+            if (isset($facts[$id]) && $date) {
+                $facts[$id]['last_event'] = strtotime($date) ?: null;
+            }
+        }
+        return $facts;
+    }
+
+    /**
+     * The "Custom Tags" category of the BS5 tag picker: the tags that belong
+     * to no taxonomy.
+     *
+     * @param array $user
+     * @return array [['id' => int, 'name' => string, 'colour' => string], ...]
+     */
+    public function getCustomTagsForPicker($user)
+    {
+        $taxonomy = ClassRegistry::init('Taxonomy');
+        $customRaw = $taxonomy->getAllTaxonomyTags(true, $user, true, true, false);
+
+        $tags = [];
+        foreach ($customRaw as $entry) {
+            $tag = $entry['Tag'];
+            if (!empty($tag['hide_tag']) || !empty($tag['is_galaxy'])) {
+                continue;
+            }
+            $tags[] = $this->pickerTagEntry($tag);
+        }
+        return $tags;
+    }
+
+    /**
+     * One picker entry, with the colour fallback the picker and
+     * Badges/tag.ctp both use for a tag whose colour was never set.
+     *
+     * @param array $tag a Tag row (unwrapped)
+     * @return array
+     */
+    public function pickerTagEntry(array $tag)
+    {
+        return [
+            'id' => (int)$tag['id'],
+            'name' => $tag['name'],
+            'colour' => !empty($tag['colour']) ? $tag['colour'] : '#0088cc',
+        ];
+    }
+
+    /**
+     * Takes only `query`, paging, `order` and `returnFormat` (json or count).
+     *
+     * @param array|null $complexQuery the `query` tree, checked and passed only by AppController::restSearch()
+     */
+    public function restSearch(array $user, $returnFormat, $filters, $paramsOnly = false, $jobId = false, &$elementCounter = 0, &$renderView = false, &$skippedElementsCounter = 0, $complexQuery = null)
+    {
+        if (!isset($this->validFormats[$returnFormat])) {
+            throw new NotFoundException('Invalid output format.');
+        }
+        $tool = new ComplexQueryTool($this, ComplexQueryTool::limitsFromConfig(), self::QUERY_FIELDS);
+        $order = [];
+        if (!empty($filters['order'])) {
+            $tool->validateOrder($filters['order'], self::REST_SEARCH_ORDER_FIELDS, 'Tag');
+            $order = $this->findOrder($filters['order'], 'Tag', self::REST_SEARCH_ORDER_FIELDS['Tag']) ?? [];
+        }
+        // a unique last key, or OFFSET paging can repeat or skip rows
+        if (!preg_grep('/^Tag\.id /', $order)) {
+            $order[] = 'Tag.id asc';
+        }
+        $limit = (int)($filters['limit'] ?? 0);
+        if ($limit < 0) {
+            throw new BadRequestException(__('The limit must be a positive integer.'));
+        }
+        $conditions = [];
+        if ($complexQuery !== null) {
+            $conditions['AND'][] = $tool->compile($tool->validate($complexQuery));
+        }
+        $tmpfile = new TmpFileTool();
+        if ($returnFormat === 'count') {
+            $elementCounter = $this->find('count', ['conditions' => $conditions, 'recursive' => -1]);
+            $tmpfile->write((string)$elementCounter);
+            return $tmpfile;
+        }
+        $namespaces = [];
+        foreach (ClassRegistry::init('Taxonomy')->listTaxonomies(['full' => false, 'enabled' => true]) as $namespace => $taxonomy) {
+            $namespaces[mb_strtolower($namespace)] = $taxonomy;
+        }
+        $entries = [];
+        $offset = $this->restSearchOffset($filters, $limit);
+        $elementCounter = 0;
+        $separator = '';
+        $tmpfile->write('{"response": [');
+        do {
+            $size = $limit ? min(self::REST_SEARCH_CHUNK, $limit - $elementCounter) : self::REST_SEARCH_CHUNK;
+            $tags = $this->find('all', [
+                'conditions' => $conditions,
+                'recursive' => -1,
+                'order' => $order,
+                'limit' => $size,
+                'offset' => $offset + $elementCounter,
+            ]);
+            foreach ($this->restSearchRows($tags, $user, $namespaces, $entries) as $row) {
+                $tmpfile->write($separator . JsonTool::encode($row));
+                $separator = ',';
+            }
+            $elementCounter += count($tags);
+        } while (count($tags) === $size && (!$limit || $elementCounter < $limit));
+        $tmpfile->write(']}' . PHP_EOL);
+        return $tmpfile;
+    }
+
+    /**
+     * Rows as the REST index returns its tags, statistics included.
+     *
+     * @param array $namespaces the enabled taxonomies by lowercased namespace
+     * @param array $entries their entries' expansions by namespace, filled as needed
+     */
+    private function restSearchRows(array $tags, array $user, array $namespaces, array &$entries)
+    {
+        if (empty($tags)) {
+            return [];
+        }
+        $ids = array_column(array_column($tags, 'Tag'), 'id');
+        $favourites = array_flip($this->FavouriteTag->find('column', [
+            'conditions' => ['FavouriteTag.user_id' => $user['id'], 'FavouriteTag.tag_id' => $ids],
+            'fields' => ['FavouriteTag.tag_id'],
+        ]));
+        $eventCounts = $this->EventTag->countForTags($ids, $user);
+        $attributeCounts = $this->AttributeTag->countForTags($ids, $user);
+        $rows = [];
+        foreach ($tags as $tag) {
+            $record = $tag['Tag'];
+            $record['favourite'] = isset($favourites[$record['id']]);
+            // the taxonomy only if the tag really is one of its entries
+            $colonPos = strpos($record['name'], ':');
+            $namespace = $colonPos > 0 ? mb_strtolower(substr($record['name'], 0, $colonPos)) : null;
+            if ($namespace !== null && isset($namespaces[$namespace])) {
+                if (!isset($entries[$namespace])) {
+                    $entries[$namespace] = ClassRegistry::init('Taxonomy')->getTaxonomyTags($namespaces[$namespace]['id'], true);
+                }
+                $upperName = strtoupper($record['name']);
+                if (isset($entries[$namespace][$upperName])) {
+                    $record['Taxonomy'] = $namespaces[$namespace];
+                    $record['Taxonomy']['expanded'] = $entries[$namespace][$upperName];
+                }
+            }
+            $record['count'] = (int)($eventCounts[$record['id']] ?? 0);
+            $record['attribute_count'] = (int)($attributeCounts[$record['id']] ?? 0);
+            $rows[] = ['Tag' => $record];
+        }
+        return $rows;
     }
 }

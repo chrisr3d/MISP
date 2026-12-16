@@ -33,6 +33,7 @@ class WorkflowBlueprintsController extends AppController
             return $this->restResponsePayload;
         }
         $this->set('menuData', ['menuList' => 'workflowBlueprints', 'menuItem' => 'index']);
+        $this->set('title_for_layout', __('Workflow Blueprints'));
     }
 
     public function add($fromEditor = false)
@@ -49,9 +50,16 @@ class WorkflowBlueprintsController extends AppController
         }
         $this->set('fromEditor', !empty($fromEditor));
         $this->set('menuData', ['menuList' => 'workflowBlueprints', 'menuItem' => 'add']);
+        if (!empty($fromEditor)) {
+            // The workflow editor keeps its own form
+            $this->render('add_from_editor');
+        } else {
+            $this->layout = false;
+            $this->render('add');
+        }
     }
 
-    public function edit($id)
+    public function edit($id, $fromEditor = false)
     {
         $params = [
             'beforeSave' => function (array $blueprint) {
@@ -66,7 +74,12 @@ class WorkflowBlueprintsController extends AppController
         $this->request->data['WorkflowBlueprint']['data'] = JsonTool::encode($this->data['WorkflowBlueprint']['data']);
         $this->set('menuData', ['menuList' => 'workflowBlueprints', 'menuItem' => 'edit']);
         $this->set('id', $id);
-        $this->render('add');
+        if (!empty($fromEditor)) {
+            $this->render('add_from_editor');
+        } else {
+            $this->layout = false;
+            $this->render('add');
+        }
     }
 
     public function delete($id)
@@ -76,6 +89,22 @@ class WorkflowBlueprintsController extends AppController
             return $this->restResponsePayload;
         }
         $this->set('menuData', ['menuList' => 'workflowBlueprints', 'menuItem' => 'delete']);
+    }
+
+    public function deleteSelection($id = null)
+    {
+        return $this->CRUD->deleteSelection($id, [
+            'modelName' => 'WorkflowBlueprint',
+            'restName' => 'WorkflowBlueprints',
+            'itemName' => 'workflow blueprint',
+            'view' => 'ajax/workflowBlueprintDeleteConfirmationForm',
+            'checkModifyCallback' => function () {
+                return $this->userRole['perm_site_admin'];
+            },
+            'multiSuccessMessageCallback' => function ($count) {
+                return __n('%s workflow blueprint deleted.', '%s workflow blueprints deleted.', $count, $count);
+            }
+        ]);
     }
 
     public function view($id)
@@ -112,7 +141,10 @@ class WorkflowBlueprintsController extends AppController
                 $workflowBlueprintData = $this->_jsonDecode($this->request->data['WorkflowBlueprint']['json']);
             }
             $this->request->data = $workflowBlueprintData;
-            $this->add();
+            return $this->add();
+        }
+        if (!$this->_isRest()) {
+            $this->layout = false;
         }
     }
 

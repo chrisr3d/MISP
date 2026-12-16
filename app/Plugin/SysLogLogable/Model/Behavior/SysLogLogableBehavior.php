@@ -1,13 +1,73 @@
 <?php
 
 App::import('Lib', 'SysLog.SysLog');	// Audit, syslogd, extra
+App::uses('AttributeValue', 'Model');
+App::uses('LogRedactionTool', 'Tools');
 
 class SysLogLogableBehavior extends LogableBehavior
 {
+    /** Actor recorded when nobody is acting: background jobs, and shells that act as no user. */
+    const SYSTEM_USER = array('email' => 'SYSTEM', 'Organisation' => array('name' => 'SYSTEM'), 'id' => 0);
+
+    /**
+     * The account a console shell acts as, published through setShellUser().
+     *
+     * Behaviours are ClassRegistry singletons, so `$this->user` is one property
+     * shared by every model, and setup() rewrites it each time a model attaches
+     * the behaviour - which any lazy association load does, mid-session. A
+     * process-wide static read at write time is what survives that. Null for
+     * every shell that acts as no user, which is every background job: those
+     * keep logging as SYSTEM.
+     *
+     * @var array|null
+     */
+    private static $shellUser = null;
+
     public function __construct()
     {
         parent::__construct();
         $this->defaults['enabled'] = !Configure::read('MISP.log_new_audit');
+    }
+
+    /**
+     * Publish the account a console shell acts as. Rows this engine writes from
+     * the shell then carry that identity - whatever models attach later - and
+     * their description says the write came from the CLI, the way an AuditLog
+     * row carries request_type = CLI. Pass null to revert to SYSTEM. Web
+     * requests ignore this and take the session user.
+     *
+     * @param array|null $user User array with id, email and Organisation.name
+     * @return void
+     */
+    public static function setShellUser($user)
+    {
+        if (empty($user['id'])) {
+            self::$shellUser = null;
+            return;
+        }
+        self::$shellUser = array(
+            'id' => (int)$user['id'],
+            'email' => isset($user['email']) ? $user['email'] : '',
+            'Organisation' => array(
+                'name' => isset($user['Organisation']['name']) ? $user['Organisation']['name'] : '',
+            ),
+        );
+    }
+
+    /**
+     * @return bool True under the console, where there is no session to read
+     */
+    private static function isShell()
+    {
+        return defined('CAKEPHP_SHELL') && CAKEPHP_SHELL;
+    }
+
+    /**
+     * @return array The actor a shell process writes as: the published user, else SYSTEM
+     */
+    private static function shellActor()
+    {
+        return self::$shellUser !== null ? self::$shellUser : self::SYSTEM_USER;
     }
 
     function afterSave(Model $Model, $created, $options = array()) {
@@ -66,7 +126,7 @@ class SysLogLogableBehavior extends LogableBehavior
 		}
 		if (isset($this->schema['change'])) {
 			$logData['Log']['change'] = '';
-			$db_fields = array_keys($Model->schema());
+			$db_fields = array_keys(AttributeValue::withValueColumns($Model->schema()));
 			$changed_fields = array();
 			foreach ( $Model->data[$Model->alias] as $key => $value ) {
 				if (isset($Model->data[$Model->alias][$Model->primaryKey]) && !empty($this->old) && isset($this->old[$Model->alias][$key])) {
@@ -79,9 +139,9 @@ class SysLogLogableBehavior extends LogableBehavior
 				}
 				// TODO Audit, removed 'revision' as well
 				if ($key != 'lastpushedid' && $key!= 'timestamp' && $key != 'revision' && $key != 'modified' && !in_array($key, $this->settings[$Model->alias]['ignore']) && $value != $old && in_array($key, $db_fields)) {
-					$sanitiseFields = ['password', 'api_key', 'authkey', 'headers', 'api_token', 'token', 'key'];
-					if (in_array($key, $sanitiseFields) || $key === 'authkey' && Configure::read('Security.do_not_log_authkeys')) {
-						$old = $value = '*****';
+					$setting = $Model->data[$Model->alias]['setting'] ?? $this->old[$Model->alias]['setting'] ?? null;
+					if (LogRedactionTool::isSecret($Model->alias, $key, $setting)) {
+						$old = $value = LogRedactionTool::MASK;
 					}
 
 				    if ($this->settings[$Model->alias]['change'] == 'full') {
@@ -115,6 +175,12 @@ class SysLogLogableBehavior extends LogableBehavior
 	}
 
 	function _saveLog(&$Model, $logData, $title = null) {
+		if (self::isShell()) {
+			// Resolve at write time: setup() runs again for every model that
+			// attaches this singleton behaviour, so an identity set once at
+			// startup does not survive a lazy association load mid-session.
+			$this->user['User'] = self::shellActor();
+		}
 		if ($title !== NULL) {
 			$logData['Log']['title'] = $title;
 		} else if ($Model->displayField == $Model->primaryKey) {
@@ -163,6 +229,12 @@ class SysLogLogableBehavior extends LogableBehavior
 				if ($this->settings[$Model->alias]['description_ids']) {
 					$logData['Log']['description'] .= ' (' . $this->user[$this->UserModel->alias][$this->UserModel->primaryKey] . ')';
 				}
+				if (self::isShell() && !empty($this->user[$this->UserModel->alias][$this->UserModel->primaryKey])) {
+					// The logs table has no request_type column (audit_logs has), so the
+					// sentence itself says it: a shell write in a user's name must never
+					// read as that user's own web activity.
+					$logData['Log']['description'] .= ' via CLI';
+				}
 			} else {
 				// UserModel is active, but the data hasnt been set. Assume system action.
 				$logData['Log']['description'] .= ' by System';
@@ -200,12 +272,6 @@ class SysLogLogableBehavior extends LogableBehavior
 					$title = 'Event ('. $Model->data[$Model->alias]['id'] .'): '. $Model->data[$Model->alias]['info'];
 					$logData['Log']['title'] = $title;
 					break;
-				case "Organisation":
-					$title = 'Organisation (' . $Model->data[$Model->alias]['id'] . '): ' . $Model->data[$Model->alias]['name'];
-					break;
-				case "Post":
-					$title = 'Post (' . $Model->data[$Model->alias]['id'] . ')';
-					break;
 				case "Regexp":
 					$title = 'Regexp ('. $Model->data[$Model->alias]['id'] .'): '. $Model->data[$Model->alias]['regexp'];
 					$logData['Log']['title'] = $title;
@@ -232,18 +298,11 @@ class SysLogLogableBehavior extends LogableBehavior
 				case "Tag":
 					$title = 'Tag ('. $Model->data[$Model->alias]['id'].'): '.  $Model->data[$Model->alias]['name'];
 					break;
-				case "Thread":
-					$title = 'Thread ('. $Model->data[$Model->alias]['id'].'): '.  $Model->data[$Model->alias]['title'];
-					break;
 				case "User":		// TODO Audit, not used here but done in UsersController
 					if (($logData['Log']['action'] == 'edit') || ($logData['Log']['action'] == 'delete')) {
 						return; // handle in model itself
 					}
 					$title = 'User ('. $Model->data[$Model->alias]['id'].'): '.  $Model->data[$Model->alias]['email'];
-					break;
-				case "Whitelist":
-					$title = 'Whitelist ('. $Model->data[$Model->alias]['id'] .'): '. $Model->data[$Model->alias]['name'];
-					$logData['Log']['title'] = $title;
 					break;
 				default:
 					if (isset($Model->combinedKeys)) {
@@ -283,9 +342,12 @@ class SysLogLogableBehavior extends LogableBehavior
         }
         $this->schema = $this->Log->schema();
 
-        $user = array('email' => 'SYSTEM', 'Organisation' => array('name' => 'SYSTEM'), 'id' => 0);
-        $isShell = defined('CAKEPHP_SHELL') && CAKEPHP_SHELL; // do not start session for shell commands
-        if (!$isShell) {
+        if (self::isShell()) {
+            // No session to start under the console; the actor is whatever the
+            // shell published through setShellUser(), otherwise SYSTEM.
+            $user = self::shellActor();
+        } else {
+            $user = self::SYSTEM_USER;
             App::uses('AuthComponent', 'Controller/Component');
             $authUser = AuthComponent::user();
             if (!empty($authUser)) {

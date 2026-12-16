@@ -83,16 +83,48 @@ class BackgroundJobsTool
         self::CMD_WORKFLOW,
     ];
 
-    const CMD_TO_SHELL_DICT = [
-        self::CMD_EVENT => 'EventShell',
-        self::CMD_SERVER => 'ServerShell',
-        self::CMD_ADMIN => 'AdminShell',
-        self::CMD_WORKFLOW => 'WorkflowShell',
+    /**
+     * Console switches that must never appear in a job's arguments.
+     *
+     * A job's arguments are handed to the `cake` console as argv, and
+     * ShellDispatcher::_parsePaths() scans the *whole* argv for these four keys
+     * - wherever they sit - taking the element after each one as a path. Any
+     * caller that lets user input reach an argument could therefore relocate the
+     * console's application root, including into an archive addressed through
+     * the phar:// stream wrapper, whose Config/core.php the Cake bootstrap then
+     * includes. Job arguments are data; they are never switches.
+     */
+    const RESERVED_ARGUMENTS = [
+        '-app', '--app',
+        '-working', '--working',
+        '-root', '--root',
+        '-webroot', '--webroot',
     ];
 
     const JOB_STATUS_PREFIX = 'job_status',
         DATA_CONTENT_PREFIX = 'data_content',
         RUNNING_JOB_PREFIX = 'running';
+
+    /**
+     * Default settings, mirroring the `SimpleBackgroundJobs` block in
+     * config.default.php. Used to backfill any key missing from the live
+     * config so consumers never receive a null/undefined setting - e.g.
+     * `max_job_history_ttl`, which is passed to the typed Redis::setex().
+     *
+     * @var array
+     */
+    const DEFAULT_SETTINGS = [
+        'redis_host' => 'localhost',
+        'redis_port' => 6379,
+        'redis_password' => '',
+        'redis_database' => 1,
+        'redis_namespace' => 'background_jobs',
+        'max_job_history_ttl' => 86400,
+        'supervisor_host' => 'localhost',
+        'supervisor_port' => 9001,
+        'supervisor_user' => 'supervisor',
+        'supervisor_password' => '',
+    ];
 
     /** @var array */
     private $settings;
@@ -102,7 +134,6 @@ class BackgroundJobsTool
      *
      * Settings should have the following format:
      *      [
-     *           'enabled' => true,
      *           'redis_host' => 'localhost',
      *           'redis_port' => 6379,
      *           'redis_password' => '',
@@ -120,11 +151,21 @@ class BackgroundJobsTool
      */
     public function __construct(array $settings)
     {
-        $this->settings = $settings;
+        // Backfill any key missing from the live config with its default, so
+        // an older config.php that predates a given key cannot pass a null
+        // through to a typed Redis call. User-supplied values take precedence.
+        $this->settings = $settings + self::DEFAULT_SETTINGS;
 
-        if ($this->settings['enabled'] === true) {
-            $this->RedisConnection = $this->createRedisConnection();
+        // max_job_history_ttl is handed to Redis::setex(int $expire); guard
+        // against a blank, zero or non-numeric config value, not just a
+        // missing key (which the union above already backfills).
+        $ttl = $this->settings['max_job_history_ttl'];
+        if (!is_numeric($ttl) || (int)$ttl <= 0) {
+            $ttl = self::DEFAULT_SETTINGS['max_job_history_ttl'];
         }
+        $this->settings['max_job_history_ttl'] = (int)$ttl;
+
+        $this->RedisConnection = $this->createRedisConnection();
     }
 
     /**
@@ -135,11 +176,6 @@ class BackgroundJobsTool
      */
     public function enqueueDataFile(array $data)
     {
-        if (!$this->settings['enabled']) {
-            // Store serialized data to tmp file when SimpleBackgroundJobs are not enabled
-            return FileAccessTool::writeToTempFile(JsonTool::encode($data));
-        }
-
         // Keep content stored in Redis for 24 hours, that should be enough to process that data
         $uuid = CakeText::uuid();
         $this->RedisConnection->setex(self::DATA_CONTENT_PREFIX . ':' . $uuid, 24 * 3600, $data);
@@ -185,17 +221,17 @@ class BackgroundJobsTool
         string $command,
         array $args = [],
         $trackStatus = null,
-        int $jobId = null,
+        ?int $jobId = null,
         array $metadata = []
     ): string {
 
-        if (!$this->settings['enabled']) {
-            return $this->resqueEnqueue($queue, self::CMD_TO_SHELL_DICT[$command], $args, $trackStatus, $jobId);
-        }
-
+        $this->validateArgs($args);
         $this->validateQueue($queue);
         $this->validateCommand($command);
 
+        if ($jobId) {
+            $metadata['job_id'] = $jobId;
+        }
         $backgroundJob = new BackgroundJob(
             [
                 'id' => CakeText::uuid(),
@@ -215,39 +251,6 @@ class BackgroundJobsTool
         }
 
         return $backgroundJob->id();
-    }
-
-    /**
-     * Enqueue a Job using the CakeResque.
-     * @deprecated
-     *
-     * @param string $queue Name of the queue to enqueue the job to.
-     * @param string $class Class of the job.
-     * @param array $args Arguments passed to the job.
-     * @param boolean $trackStatus Whether to track the status of the job.
-     * @param int|null $jobId Id of the relational database record representing the job.
-     * @return string Job Id.
-     */
-    private function resqueEnqueue(
-        string $queue,
-        string $class,
-        $args = [],
-        $trackStatus = null,
-        int $jobId = null
-    ): string {
-
-        $process_id = CakeResque::enqueue(
-            $queue,
-            $class,
-            $args,
-            $trackStatus
-        );
-
-        if ($jobId) {
-            $this->updateJobProcessId($jobId, $process_id);
-        }
-
-        return $process_id;
     }
 
     /**
@@ -272,7 +275,14 @@ class BackgroundJobsTool
             if ($rawJob[1] instanceof BackgroundJob) {
                 return $rawJob[1];
             }
-            return new BackgroundJob($rawJob[1]);
+            if (is_array($rawJob[1]) && isset($rawJob[1]['id'], $rawJob[1]['command']) &&
+                is_string($rawJob[1]['id']) && is_string($rawJob[1]['command']) &&
+                (!isset($rawJob[1]['args']) || is_array($rawJob[1]['args']))
+            ) {
+                return new BackgroundJob($rawJob[1]);
+            }
+            // Already popped: dropping it keeps the worker alive instead of ending it on every restart.
+            CakeLog::error("Dropped a malformed background job record from queue `$queue`.");
         }
 
         return null;
@@ -341,10 +351,44 @@ class BackgroundJobsTool
 
         if ($rawJob instanceof BackgroundJob) {
             return $rawJob;
-        } else if ($rawJob) {
+        } else if (is_array($rawJob)) {
             return new BackgroundJob($rawJob);
+        } else if ($rawJob) {
+            CakeLog::warning("Could not decode status of background job $jobId from Redis, ignoring it.");
         }
 
+        return null;
+    }
+
+    /**
+     * The job of a `jobs` row that is waiting in the queue or running, found
+     * by the row id enqueue() puts in its metadata.
+     *
+     * @param string $queue Queue name, e.g. 'default'.
+     * @param int $jobId Id of the relational database record representing the job.
+     * @return BackgroundJob|null
+     * @throws RedisException
+     */
+    public function findQueuedJob(string $queue, int $jobId)
+    {
+        $this->validateQueue($queue);
+
+        $jobs = [];
+        foreach ($this->RedisConnection->lRange($queue, 0, -1) ?: [] as $rawJob) {
+            $jobs[] = $rawJob instanceof BackgroundJob ? $rawJob : new BackgroundJob($rawJob);
+        }
+        $running = $this->runningJobs();
+        foreach (array_keys($running[$queue] ?? []) as $backgroundJobId) {
+            $job = $this->getJob($backgroundJobId);
+            if ($job !== null) {
+                $jobs[] = $job;
+            }
+        }
+        foreach ($jobs as $job) {
+            if ((int)($job->metadata()['job_id'] ?? 0) === $jobId) {
+                return $job;
+            }
+        }
         return null;
     }
 
@@ -415,10 +459,6 @@ class BackgroundJobsTool
     public function getQueueSize(string $queue): int
     {
         $this->validateQueue($queue);
-
-        if (!$this->settings['enabled']) {
-            return CakeResque::getQueueSize($queue);
-        }
 
         return $this->RedisConnection->llen($queue);
     }
@@ -525,6 +565,18 @@ class BackgroundJobsTool
     }
 
     /**
+     * Stops workers
+     *
+     * @param boolean $waitForStop
+     * @return void
+     * @throws Exception
+     */
+    public function stopWorkers(bool $waitForStop = false)
+    {
+        $this->getSupervisor()->stopProcessGroup(self::MISP_WORKERS_PROCESS_GROUP, $waitForStop);
+    }
+
+    /**
      * Restarts workers
      *
      * @param boolean $waitForRestart
@@ -556,10 +608,6 @@ class BackgroundJobsTool
      */
     public function getStatus(): int
     {
-        if (!$this->settings['enabled']) {
-            return self::STATUS_NOT_ENABLED;
-        }
-
         try {
             $redisStatus = $this->RedisConnection->ping();
         } catch (Exception $exception) {
@@ -633,6 +681,35 @@ class BackgroundJobsTool
                     implode(', ', self::ALLOWED_COMMANDS)
                 )
             );
+        }
+
+        return true;
+    }
+
+    /**
+     * Validate job arguments
+     *
+     * Refuses the console's own path switches, which would otherwise let an
+     * argument carrying user input move the application root of the process
+     * that runs the job. See RESERVED_ARGUMENTS.
+     *
+     * @param array $args
+     * @return boolean
+     * @throws InvalidArgumentException
+     */
+    private function validateArgs(array $args): bool
+    {
+        foreach ($args as $arg) {
+            if (is_string($arg) && in_array($arg, self::RESERVED_ARGUMENTS, true)) {
+                throw new InvalidArgumentException(
+                    sprintf('Job argument "%s" is reserved by the console dispatcher.', $arg)
+                );
+            }
+        }
+        // Redis' JSON serializer and CakeResque both store the job as JSON; a value it cannot
+        // encode (invalid UTF-8) is queued as a record no worker can read.
+        if (json_encode($args) === false) {
+            throw new InvalidArgumentException('Job arguments cannot be encoded: ' . json_last_error_msg());
         }
 
         return true;
